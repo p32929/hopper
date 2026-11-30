@@ -114,6 +114,7 @@
     filter: '',
     error: null,
     loading: false,
+    clip: null, // { op: 'copy' | 'move', dir, entries } waiting to be pasted
   };
 
   const join = (dir, name) => (dir.endsWith(S.sep) ? dir + name : dir + S.sep + name);
@@ -178,6 +179,7 @@
     renderHead();
     renderList();
     renderActions();
+    renderClip();
     renderStatus();
     $('btn-up').disabled = !S.parent;
     $('content').classList.toggle('is-grid', S.view === 'grid');
@@ -304,9 +306,91 @@
     return h('span', { class: `badge kind-${entry.kind}` }, icon(kindIcon(entry)));
   }
 
+  // ---- video thumbnails: the browser loads the video, jumps in a little and draws that frame ----
+  const videoThumbs = new Map(); // "path|size|modified" -> image URL, or null when no frame could be made
+  const thumbJobs = new Map(); // same key -> promise while a frame is being made
+  const thumbWaiting = [];
+  let thumbsRunning = 0;
+
+  function grabFrame(url) {
+    return new Promise((resolve) => {
+      const v = document.createElement('video');
+      let timer;
+      const finish = (blob) => {
+        clearTimeout(timer);
+        v.removeAttribute('src'); // lets the browser close the connection
+        v.load();
+        resolve(blob ? URL.createObjectURL(blob) : null);
+      };
+      const draw = () => {
+        if (v.readyState < 2 || !v.videoWidth) return finish(null);
+        const scale = Math.min(1, 320 / v.videoWidth);
+        const c = document.createElement('canvas');
+        c.width = Math.round(v.videoWidth * scale);
+        c.height = Math.round(v.videoHeight * scale);
+        c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+        c.toBlob(finish, 'image/jpeg', 0.75);
+      };
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = 'auto';
+      v.addEventListener('loadedmetadata', () => {
+        const d = v.duration;
+        if (Number.isFinite(d) && d > 0) {
+          v.addEventListener('seeked', draw, { once: true });
+          v.currentTime = Math.min(5, d / 4); // past the black opening or fade-in many videos start with
+        } else { // no length stored (common for recordings): jumping may never finish, so take the first frame
+          v.addEventListener('loadeddata', draw, { once: true });
+        }
+      }, { once: true });
+      v.addEventListener('error', () => finish(null), { once: true });
+      timer = setTimeout(draw, 15000); // a slow or odd file: use whatever frame is there, if any
+      v.src = url;
+    });
+  }
+
+  // ponytail: two at a time, so a folder full of videos never blocks browsing; raise it if thumbnails feel slow
+  function pumpThumbs() {
+    while (thumbsRunning < 2 && thumbWaiting.length) {
+      const { key, url, done } = thumbWaiting.shift();
+      thumbsRunning++;
+      grabFrame(url).then((src) => {
+        videoThumbs.set(key, src);
+        thumbJobs.delete(key);
+        thumbsRunning--;
+        done(src);
+        pumpThumbs();
+      });
+    }
+  }
+
+  function videoThumb(key, url) {
+    if (!thumbJobs.has(key)) {
+      thumbJobs.set(key, new Promise((done) => { thumbWaiting.push({ key, url, done }); pumpThumbs(); }));
+    }
+    return thumbJobs.get(key);
+  }
+
+  function videoTile(src) {
+    return h('span', { class: 'vthumb' }, h('img', { class: S.view === 'grid' ? '' : 'thumb', src, alt: '' }), h('span', { class: 'vthumb-play' }, icon('play')));
+  }
+
+  // Frames are only made for videos scrolled into view
+  const onScreen = new Map(); // placeholder element -> start function
+  const thumbObserver = 'IntersectionObserver' in window ? new IntersectionObserver((seen) => {
+    for (const s of seen) {
+      if (!s.isIntersecting) continue;
+      thumbObserver.unobserve(s.target);
+      onScreen.get(s.target)?.();
+      onScreen.delete(s.target);
+    }
+  }, { rootMargin: '200px' }) : null;
+
   function renderList() {
     const listing = $('listing');
     const empty = $('empty');
+    thumbObserver?.disconnect();
+    onScreen.clear();
     listing.replaceChildren();
     listing.className = `listing${S.view === 'grid' ? ' grid' : ''}`;
     const rows = visibleEntries();
@@ -370,7 +454,18 @@
     // Image thumbnails fall back to the file icon if the picture cannot be shown
     const thumb = isImage ? h('img', { class: S.view === 'grid' ? '' : 'thumb', src: downloadUrl(full, true), loading: 'lazy', alt: '' }) : null;
     thumb?.addEventListener('error', () => thumb.replaceWith(badge(e)));
-    const lead = S.view === 'grid' ? h('div', { class: 'tile' }, thumb || badge(e)) : thumb || badge(e);
+    let leadIcon = thumb || badge(e);
+    if (e.preview === 'video' && !e.broken && thumbObserver) { // the icon is swapped for a frame of the video once it is made
+      const key = `${full}|${e.size}|${e.modified}`;
+      const src = videoThumbs.get(key);
+      if (src) leadIcon = videoTile(src);
+      else if (src === undefined) {
+        const placeholder = leadIcon;
+        onScreen.set(placeholder, () => videoThumb(key, downloadUrl(full, true)).then((s) => { if (s && placeholder.isConnected) placeholder.replaceWith(videoTile(s)); }));
+        queueMicrotask(() => { if (placeholder.isConnected) thumbObserver.observe(placeholder); });
+      }
+    }
+    const lead = S.view === 'grid' ? h('div', { class: 'tile' }, leadIcon) : leadIcon;
 
     const name = h('span', { class: 'label', title: e.name }, e.name);
     const nameCell = S.view === 'grid'
@@ -380,10 +475,15 @@
     const actions = h('div', { class: 'row-actions' },
       rowAction('download', isDir ? 'Download as ZIP' : 'Download', 'act-download', () => downloadEntries([e])),
       rowAction('pencil', 'Rename', 'act-rename', () => renameEntry(e)),
-      rowAction('trash', 'Delete', 'act-delete', () => deleteEntries([e])));
+      rowAction('trash', 'Delete', 'act-delete', () => deleteEntries([e])),
+      h('button', {
+        class: 'icon-btn small act-more', 'aria-label': `More actions for ${e.name}`, title: 'More', 'aria-haspopup': 'menu',
+        onclick: (ev) => { ev.stopPropagation(); entryMenu(e.name, { anchor: ev.currentTarget.getBoundingClientRect() }); },
+      }, icon('more')));
 
+    const cut = S.clip?.op === 'move' && S.clip.dir === S.path && S.clip.entries.some((x) => x.name === e.name);
     const row = h('div', {
-      class: `row${selected ? ' selected' : ''}${isHidden(e) ? ' is-hidden' : ''}`,
+      class: `row${selected ? ' selected' : ''}${isHidden(e) ? ' is-hidden' : ''}${cut ? ' is-cut' : ''}`,
       role: 'row',
       tabindex: '0',
       data: { testid: 'row', name: e.name, type: e.type, path: full },
@@ -416,6 +516,14 @@
     $('btn-download-label').textContent = single ? 'Download' : 'Download as ZIP';
     $('btn-download').setAttribute('aria-label', single ? 'Download' : 'Download as ZIP');
     $('btn-rename').hidden = sel.length !== 1;
+  }
+
+  function renderClip() {
+    const c = S.clip;
+    $('clip-bar').hidden = !c;
+    if (!c) return;
+    $('clip-text').textContent = `${plural(c.entries.length, 'item')} to ${c.op === 'move' ? 'move' : 'copy'}`;
+    $('clip-text').title = c.entries.map((e) => e.name).join('\n');
   }
 
   function renderStatus() {
@@ -485,6 +593,46 @@
         h('button', { class: 'btn', type: 'button', onclick: () => close(false) }, 'Cancel'),
         h('button', { class: `btn ${danger ? 'danger solid' : 'primary'}`, type: 'submit', id: 'dlg-ok' }, confirm))))
       .then(Boolean);
+  }
+
+  /**
+   * Asks what to do with each name that is already in the folder.
+   * clashes: [{ name, isDir, canReplace }]. Resolves to Map(name -> 'replace' | 'keep' | 'skip'),
+   * or null when the dialog is closed (cancel everything).
+   */
+  async function askConflicts(clashes) {
+    const out = new Map();
+    let all = null;
+    for (let i = 0; i < clashes.length; i++) {
+      const c = clashes[i];
+      if (all) { out.set(c.name, all === 'replace' && !c.canReplace ? 'keep' : all); continue; }
+      const left = clashes.length - i - 1;
+      const res = await dialog((close) => {
+        const box = left ? h('input', { type: 'checkbox', class: 'check', id: 'dlg-all' }) : null;
+        const pick = (action) => close({ action, all: Boolean(box?.checked) });
+        return h('form', { method: 'dialog', 'data-testid': 'conflict', onsubmit: (e) => e.preventDefault() },
+          h('h2', {}, `“${c.name}” already exists`),
+          h('p', {}, !c.canReplace
+            ? `There is already a ${c.isDir ? 'file' : 'folder'} with this name here, so this ${c.isDir ? 'folder' : 'file'} can only be kept as a copy or skipped.`
+            : c.isDir ? 'A folder with this name is already here. Merge puts the new files into it and replaces files that have the same name.'
+              : 'A file with this name is already here.'),
+          box ? h('label', { class: 'dlg-check', for: 'dlg-all' }, box, `Do the same for the other ${plural(left, 'item')}`) : null,
+          h('div', { class: 'dlg-actions' },
+            h('button', { class: 'btn', type: 'button', onclick: () => pick('skip') }, 'Skip'),
+            h('button', { class: 'btn', type: 'button', onclick: () => pick('keep') }, 'Keep both'),
+            c.canReplace ? h('button', { class: 'btn primary', type: 'button', id: 'dlg-ok', onclick: () => pick('replace') }, c.isDir ? 'Merge' : 'Replace') : null));
+      });
+      if (!res) return null;
+      out.set(c.name, res.action);
+      if (res.all) all = res.action;
+    }
+    return out;
+  }
+
+  /** The names in `wanted` that are already in a folder whose entries are `entries`. */
+  function findClashes(wanted, entries) {
+    const taken = new Map(entries.map((e) => [e.name, e.type === 'dir']));
+    return wanted.filter((w) => taken.has(w.name)).map((w) => ({ ...w, canReplace: taken.get(w.name) === w.isDir }));
   }
 
   // ------------------------------------------------------------------
@@ -741,6 +889,159 @@
     }
   }
 
+  // ---- copy, cut, paste ----
+  function clipEntries(list, op) {
+    if (!list.length) return;
+    S.clip = { op, dir: S.path, entries: list.map((e) => ({ name: e.name, type: e.type })) };
+    toast(`${op === 'move' ? 'Cut' : 'Copied'} ${plural(list.length, 'item')}. Open a folder and choose Paste.`);
+    S.selected.clear();
+    renderList();
+    renderActions();
+    renderClip();
+  }
+
+  function clearClip() {
+    S.clip = null;
+    renderList();
+    renderClip();
+  }
+
+  /** Pastes what was copied or cut into `dest` (this folder by default), asking about names already there. */
+  async function paste(dest = S.path) {
+    const clip = S.clip;
+    if (!clip || !dest) return;
+    if (clip.op === 'move' && clip.dir === dest) { toast('Those items are already in this folder'); return; }
+    let items = clip.entries.map((e) => ({ name: e.name, isDir: e.type === 'dir', path: join(clip.dir, e.name) }));
+    if (clip.dir !== dest) { // in their own folder a copy is a duplicate: nothing to ask
+      let entries = S.entries;
+      if (dest !== S.path) {
+        try { entries = (await api(`/api/list?${qs({ path: dest })}`)).entries; } catch (err) { toast(err.message, 'error'); return; }
+      }
+      const clashes = findClashes(items, entries);
+      const choice = clashes.length ? await askConflicts(clashes) : new Map();
+      if (!choice) return;
+      items = items.filter((i) => choice.get(i.name) !== 'skip').map((i) => ({ ...i, mode: choice.get(i.name) }));
+    }
+    if (!items.length) return;
+    const n = plural(items.length, 'item');
+    toast(`${clip.op === 'move' ? 'Moving' : 'Copying'} ${n}…`);
+    try {
+      await api('/api/paste', { json: { op: clip.op, dest, items: items.map((i) => ({ path: i.path, mode: i.mode === 'replace' ? 'replace' : undefined })) } });
+      if (clip.op === 'move') S.clip = null;
+      toast(`${clip.op === 'move' ? 'Moved' : 'Copied'} ${n}`);
+    } catch (err) { toast(err.message, 'error'); }
+    await refresh();
+  }
+
+  async function duplicateEntries(list) {
+    try {
+      const res = await api('/api/paste', { json: { op: 'copy', dest: S.path, items: list.map((e) => ({ path: join(S.path, e.name) })) } });
+      toast(res.names.length === 1 ? `Made “${res.names[0]}”` : `Duplicated ${plural(res.names.length, 'item')}`);
+    } catch (err) { toast(err.message, 'error'); }
+    await refresh();
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch { // the clipboard API needs HTTPS; this older way also works over plain HTTP
+      const ta = h('textarea', { style: 'position:fixed;opacity:0', 'aria-hidden': 'true' });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast('Path copied');
+  }
+
+  // ---- context menu (right-click, or the ⋯ buttons) ----
+  const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+  let menuEl = null;
+
+  function closeContextMenu() {
+    menuEl?.remove();
+    menuEl = null;
+  }
+
+  /** items: [{ icon, label, hint, danger, run }] with '-' for a separator; falsy items are left out. */
+  function showContextMenu(items, { x = 0, y = 0, anchor } = {}) {
+    closeContextMenu();
+    const list = items.filter(Boolean).filter((it, i, a) => it !== '-' || (i > 0 && a[i - 1] !== '-' && i < a.length - 1));
+    const menu = h('div', { class: 'ctx-menu', role: 'menu', tabindex: '-1', 'data-testid': 'context-menu' },
+      list.map((it) => (it === '-' ? h('div', { class: 'ctx-sep', role: 'separator' }) : h('button', {
+        class: `ctx-item${it.danger ? ' danger' : ''}`, role: 'menuitem', type: 'button',
+        onclick: () => { closeContextMenu(); it.run(); },
+      }, icon(it.icon), h('span', {}, it.label), it.hint ? h('kbd', {}, it.hint) : null))));
+    document.body.append(menu);
+    const r = menu.getBoundingClientRect();
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    if (anchor) { // under the button, right edges lined up; above it when there is no room below
+      x = anchor.right - r.width;
+      y = anchor.bottom + r.height + 4 > H ? anchor.top - r.height - 4 : anchor.bottom + 4;
+    }
+    menu.style.left = `${Math.max(8, Math.min(x, W - r.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, H - r.height - 8))}px`;
+    menu.addEventListener('keydown', (e) => {
+      const btns = [...menu.querySelectorAll('.ctx-item')];
+      const i = btns.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        btns[(i + (e.key === 'ArrowDown' ? 1 : btns.length - (i < 0 ? 0 : 1))) % btns.length].focus();
+      } else if (e.key === 'Tab') e.preventDefault();
+    });
+    menu.focus({ preventScroll: true });
+    menuEl = menu;
+  }
+
+  /** Menu for an item: acts on the whole selection when the item is part of it. */
+  function entryMenu(name, pos) {
+    if (!S.selected.has(name)) {
+      S.selected = new Set([name]);
+      S.lastChecked = name;
+      renderList();
+      renderActions();
+    }
+    const list = selectedEntries();
+    const one = list.length === 1 ? list[0] : null;
+    const many = list.length > 1 ? ` ${list.length} items` : '';
+    showContextMenu([
+      one && { icon: one.type === 'dir' ? 'folder' : 'eye', label: 'Open', run: () => openEntry(one) },
+      { icon: 'download', label: one?.type === 'file' ? 'Download' : `Download${many} as ZIP`, run: () => downloadEntries(list) },
+      '-',
+      { icon: 'copy', label: `Copy${many}`, hint: `${MOD}C`, run: () => clipEntries(list, 'copy') },
+      { icon: 'scissors', label: `Cut${many}`, hint: `${MOD}X`, run: () => clipEntries(list, 'move') },
+      one?.type === 'dir' && S.clip && { icon: 'clipboard', label: 'Paste into this folder', run: () => paste(join(S.path, one.name)) },
+      { icon: 'files', label: `Duplicate${many}`, run: () => duplicateEntries(list) },
+      '-',
+      one && { icon: 'pencil', label: 'Rename', hint: 'F2', run: () => renameEntry(one) },
+      one && { icon: 'link', label: 'Copy path', run: () => copyText(join(S.path, one.name)) },
+      '-',
+      { icon: 'trash', label: `Delete${many}`, hint: 'Del', danger: true, run: () => deleteEntries(list) },
+    ], pos);
+  }
+
+  function folderMenu(pos) {
+    if (S.selected.size) { S.selected.clear(); renderList(); renderActions(); }
+    showContextMenu([
+      S.clip && { icon: 'clipboard', label: `Paste ${plural(S.clip.entries.length, 'item')}`, hint: `${MOD}V`, run: () => paste() },
+      '-',
+      { icon: 'folder-plus', label: 'New folder', run: newFolder },
+      { icon: 'upload', label: 'Upload files', run: () => $('file-input').click() },
+      { icon: 'folder', label: 'Upload folder', run: () => $('dir-input').click() },
+      '-',
+      { icon: 'check', label: 'Select all', hint: `${MOD}A`, run: selectAll },
+      { icon: 'refresh', label: 'Refresh', run: refresh },
+    ], pos);
+  }
+
+  function selectAll() {
+    S.selected = new Set(visibleEntries().map((x) => x.name));
+    renderList();
+    renderActions();
+  }
+
   // ------------------------------------------------------------------
   // Uploads (chunked, resumable, 2 at a time)
   // ------------------------------------------------------------------
@@ -755,21 +1056,50 @@
   const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  function addUploads(items) {
-    // items: [{ file, rel }]
+  async function addUploads(items) {
+    // items: [{ file, rel }] or [{ folder }] for an empty folder; rel and folder use "/"
     if (!items.length) return;
     if (!S.path || S.error) { toast('Open a folder first, then upload', 'error'); return; }
+    const base = S.path;
+
+    // What goes into this folder at the top (a file, or the folder a folder upload starts with)
+    const tops = new Map(); // name -> is a folder
+    for (const i of items) {
+      const [top, ...rest] = (i.folder ?? i.rel).split('/');
+      tops.set(top, tops.get(top) || rest.length > 0 || i.folder !== undefined);
+    }
+    const clashes = findClashes([...tops].map(([name, isDir]) => ({ name, isDir })), S.entries);
+    const choice = clashes.length ? await askConflicts(clashes) : new Map();
+    if (!choice) return;
+    // "Keep both" for a folder: upload it as "name (1)" (the server only renames single files)
+    const taken = new Set(S.entries.map((e) => e.name));
+    const renamed = new Map();
+    for (const [name, action] of choice) {
+      if (action !== 'keep' || !tops.get(name)) continue;
+      let k = 1;
+      while (taken.has(`${name} (${k})`)) k++;
+      taken.add(`${name} (${k})`);
+      renamed.set(name, `${name} (${k})`);
+    }
+    const plan = [];
+    for (const i of items) {
+      const rel = i.folder ?? i.rel;
+      const top = rel.split('/')[0];
+      if (choice.get(top) === 'skip') continue;
+      const fixed = renamed.has(top) ? renamed.get(top) + rel.slice(top.length) : rel;
+      plan.push(i.folder !== undefined ? { folder: fixed } : { file: i.file, rel: fixed, mode: choice.get(top) === 'replace' ? 'replace' : '' });
+    }
+
     if (!jobs.some((j) => j.state === 'queued' || j.state === 'uploading')) {
       // new batch: drop old finished rows
       jobs.splice(0, jobs.length, ...jobs.filter((j) => j.state === 'error'));
     }
-    const folders = items.filter((i) => i.folder);
-    items = items.filter((i) => !i.folder);
-    const base = S.path;
+    const folders = plan.filter((i) => i.folder);
+    items = plan.filter((i) => !i.folder);
     for (const f of folders) api('/api/mkdir', { json: { path: base, name: f.folder, parents: true } }).then(() => { if (base === S.path) refresh(); }).catch(() => {});
     if (!items.length) return;
-    for (const { file, rel } of items) {
-      jobs.push({ id: uid(), file, rel, dir: S.path, state: 'queued', loaded: 0, total: file.size, error: '', xhr: null, cancelled: false, finalName: rel });
+    for (const { file, rel, mode } of items) {
+      jobs.push({ id: uid(), file, rel, mode, dir: base, state: 'queued', loaded: 0, total: file.size, error: '', xhr: null, cancelled: false, finalName: rel });
     }
     $('uploads').hidden = false;
     $('uploads').classList.remove('collapsed');
@@ -795,7 +1125,7 @@
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       job.xhr = xhr;
-      xhr.open('POST', `/api/upload?${qs({ path: job.dir, name: job.rel, id: job.id, offset, total: job.total })}`);
+      xhr.open('POST', `/api/upload?${qs({ path: job.dir, name: job.rel, id: job.id, offset, total: job.total, ...(job.mode && { mode: job.mode }) })}`);
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.upload.onprogress = (e) => { job.loaded = offset + e.loaded; };
       xhr.onload = () => {
@@ -1033,6 +1363,24 @@
     $('btn-rename').onclick = () => { const [e] = selectedEntries(); if (e) renameEntry(e); };
     $('btn-delete').onclick = () => deleteEntries(selectedEntries());
     $('btn-clear').onclick = () => { S.selected.clear(); renderList(); renderActions(); };
+    $('btn-more').onclick = (e) => { const [first] = selectedEntries(); if (first) entryMenu(first.name, { anchor: e.currentTarget.getBoundingClientRect() }); };
+    $('btn-paste').onclick = () => paste();
+    $('btn-clip-clear').onclick = clearClip;
+
+    $('content').addEventListener('contextmenu', (e) => {
+      if (S.error || !S.path || e.target.closest('input')) return;
+      e.preventDefault();
+      const row = e.target.closest('.row');
+      // the keyboard's menu key reports no position: open it at the item instead
+      const r = (row || $('content')).getBoundingClientRect();
+      const pos = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: r.left + 40, y: r.top + (row ? r.height : 40) };
+      if (row) entryMenu(row.dataset.name, pos);
+      else folderMenu(pos);
+    });
+    document.addEventListener('pointerdown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeContextMenu(); }, true);
+    $('content').addEventListener('scroll', closeContextMenu);
+    window.addEventListener('resize', closeContextMenu);
+    window.addEventListener('blur', closeContextMenu);
 
     $('uploads-toggle').onclick = () => $('uploads').classList.toggle('collapsed');
     $('uploads-close').onclick = () => {
@@ -1051,16 +1399,18 @@
     document.addEventListener('keydown', (e) => {
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
       if (document.querySelector('dialog[open]')) return;
+      if (menuEl) { if (e.key === 'Escape' || e.key === 'Tab') closeContextMenu(); return; }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); editPath(); return; }
       if (e.key === 'ArrowUp' && e.altKey && S.parent) { e.preventDefault(); navigate(S.parent); return; }
       if (typing) { if (e.key === 'Escape' && document.activeElement === $('search')) { $('search').value = ''; S.filter = ''; $('search').blur(); renderList(); renderStatus(); } return; }
       if (e.key === '/') { e.preventDefault(); $('search').focus(); }
-      else if (mod && e.key.toLowerCase() === 'a') {
+      else if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); }
+      else if (mod && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x') && S.selected.size && !getSelection().toString()) {
         e.preventDefault();
-        S.selected = new Set(visibleEntries().map((x) => x.name));
-        renderList(); renderActions();
-      } else if (e.key === 'Escape') { S.selected.clear(); renderList(); renderActions(); }
+        clipEntries(selectedEntries(), e.key.toLowerCase() === 'x' ? 'move' : 'copy');
+      } else if (mod && e.key.toLowerCase() === 'v' && S.clip) { e.preventDefault(); paste(); }
+      else if (e.key === 'Escape') { S.selected.clear(); renderList(); renderActions(); }
       else if (e.key === 'Delete' && S.selected.size) deleteEntries(selectedEntries());
       else if (e.key === 'F2' && S.selected.size === 1) renameEntry(selectedEntries()[0]);
     });

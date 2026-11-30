@@ -19,14 +19,14 @@ A clean, self-hosted web file manager with **zero dependencies**. Clone it, run 
 
 ## Features
 
-1. **A fast, tidy interface:** list or grid view, sorting, a filter box, breadcrumbs you can type into, and light and dark themes.
+1. **A fast, tidy interface:** list or grid view with **thumbnails for photos and videos** (video frames are made by your browser, so the server needs nothing extra), sorting, a filter box, breadcrumbs you can type into, and light and dark themes.
 2. **Upload** files or whole folders with a button or by drag and drop. Big files go up in pieces and **pick up where they stopped** after a network hiccup. You see progress, speed and time left, and you can cancel.
 3. **Download** one file, or pick several files and folders (or a whole folder) and get them as **one ZIP**. The ZIP is made by Hopper itself, works for files over 4 GB and folders with more than 65,535 files, and skips re-compressing videos and photos, so it is quick.
-4. **Create folders, rename and delete** (deleting asks first).
+4. **Copy, cut and paste, duplicate, rename, create folders and delete** (deleting asks first). Right-click a file or folder, or tap its **⋯** button on a phone, for a menu with every action; right-click empty space for paste, new folder and upload.
 5. **Preview in the browser** instead of downloading: images, video, audio, PDF, and any text or code file (`.js`, `.py`, `.json`, `Dockerfile`, logs and more) with colours, line numbers, and the arrow keys to move to the next or previous file.
-6. **Keyboard shortcuts:** `/` filter, `Ctrl/Cmd+A` select all, `F2` rename, `Delete` delete, `Alt+↑` parent folder, `Ctrl/Cmd+L` type a path.
+6. **Keyboard shortcuts:** `/` filter, `Ctrl/Cmd+A` select all, `Ctrl/Cmd+C` / `X` / `V` copy, cut and paste, `F2` rename, `Delete` delete, `Alt+↑` parent folder, `Ctrl/Cmd+L` type a path.
 7. Works well on **phones and tablets**.
-8. **Never overwrites:** uploading `photo.jpg` twice gives you `photo (1).jpg`.
+8. **Asks before overwriting:** when an upload or a paste meets a name that is already there, you choose **Replace** (for a folder: **Merge**), **Keep both** (`photo (1).jpg`) or **Skip**, for each item or all at once. A replaced file is only swapped out once the new one has fully arrived.
 
 ## How to run it
 

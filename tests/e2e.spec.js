@@ -180,13 +180,76 @@ test('big files go up in several chunks and arrive intact', async ({ page, reque
   expect((await download(request, sandbox + sep + 'chunky.dat')).equals(data)).toBe(true);
 });
 
-test('uploading a name that already exists keeps both files', async ({ page, request }) => {
+test('uploading a name that already exists asks: keep both, replace or skip', async ({ page, request }) => {
   await seed(request, sandbox, 'same.txt', 'old');
   await open(page);
-  await page.locator('#file-input').setInputFiles({ name: 'same.txt', mimeType: 'text/plain', buffer: Buffer.from('new') });
+  const dlg = page.getByTestId('conflict');
+  const pick = (name) => page.locator('#file-input').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('new') });
+
+  await pick('same.txt');
+  await expect(dlg.getByRole('heading')).toHaveText('“same.txt” already exists');
+  await dlg.getByRole('button', { name: 'Keep both' }).click();
   await expect(row(page, 'same (1).txt')).toBeVisible();
   expect((await download(request, sandbox + sep + 'same.txt')).toString()).toBe('old');
   expect((await download(request, sandbox + sep + 'same (1).txt')).toString()).toBe('new');
+
+  await pick('same.txt');
+  await dlg.getByRole('button', { name: 'Skip' }).click();
+  await expect(dlg).toBeHidden();
+  await pick('same.txt');
+  await page.keyboard.press('Escape'); // closing the question cancels the upload
+  await expect(dlg).toBeHidden();
+  await expect(page.getByTestId('uploads')).toContainText('Uploaded 1 file'); // only the first one ran
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['same (1).txt', 'same.txt']);
+
+  await pick('same.txt');
+  await dlg.getByRole('button', { name: 'Replace' }).click();
+  await expect.poll(async () => (await download(request, sandbox + sep + 'same.txt')).toString()).toBe('new');
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['same (1).txt', 'same.txt']);
+});
+
+test('several clashes can be answered at once', async ({ page, request }) => {
+  for (const n of ['a', 'b', 'c']) await seed(request, sandbox, `${n}.txt`, 'old');
+  await open(page);
+  await page.locator('#file-input').setInputFiles(['a', 'b', 'c', 'd'].map((n) => ({ name: `${n}.txt`, mimeType: 'text/plain', buffer: Buffer.from('new') })));
+  const dlg = page.getByTestId('conflict');
+  await expect(dlg.getByRole('heading')).toHaveText('“a.txt” already exists');
+  await dlg.getByRole('button', { name: 'Skip' }).click(); // a: skip, just this one
+  await expect(dlg.getByRole('heading')).toHaveText('“b.txt” already exists');
+  await dlg.getByLabel('Do the same for the other 1 item').check();
+  await dlg.getByRole('button', { name: 'Replace' }).click(); // b and c: replace
+  await expect(row(page, 'd.txt')).toBeVisible();
+  await expect.poll(async () => (await download(request, sandbox + sep + 'c.txt')).toString()).toBe('new');
+  const read = async (n) => (await download(request, sandbox + sep + n)).toString();
+  expect([await read('a.txt'), await read('b.txt'), await read('c.txt'), await read('d.txt')]).toEqual(['old', 'new', 'new', 'new']);
+  expect((await readDir(request, sandbox)).length).toBe(4);
+});
+
+test('uploading a folder that already exists can merge it or keep both', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'trip' });
+  await seed(request, sandbox + sep + 'trip', 'plan.txt', 'old plan');
+  await seed(request, sandbox + sep + 'trip', 'mine.txt', 'mine');
+  await open(page);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-up-'));
+  fs.mkdirSync(path.join(dir, 'trip', 'day1'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'trip', 'plan.txt'), 'new plan');
+  fs.writeFileSync(path.join(dir, 'trip', 'day1', 'map.txt'), 'map');
+  const dlg = page.getByTestId('conflict');
+
+  await page.locator('#dir-input').setInputFiles(path.join(dir, 'trip'));
+  await expect(dlg).toContainText('Merge puts the new files into it');
+  await dlg.getByRole('button', { name: 'Keep both' }).click();
+  await expect(row(page, 'trip (1)')).toBeVisible();
+  await expect.poll(async () => (await readDir(request, sandbox + sep + 'trip (1)')).map((e) => e.name).sort()).toEqual(['day1', 'plan.txt']);
+  expect((await readDir(request, sandbox + sep + 'trip')).map((e) => e.name).sort()).toEqual(['mine.txt', 'plan.txt']);
+
+  await page.locator('#dir-input').setInputFiles(path.join(dir, 'trip'));
+  await dlg.getByRole('button', { name: 'Merge' }).click();
+  await expect.poll(async () => (await readDir(request, sandbox + sep + 'trip')).map((e) => e.name).sort()).toEqual(['day1', 'mine.txt', 'plan.txt']);
+  expect((await download(request, [sandbox, 'trip', 'plan.txt'].join(sep))).toString()).toBe('new plan');
+  expect((await download(request, [sandbox, 'trip', 'day1', 'map.txt'].join(sep))).toString()).toBe('map');
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['trip', 'trip (1)']);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('uploads a whole folder and keeps its structure', async ({ page, request }) => {
@@ -359,6 +422,110 @@ test('deleting asks first; cancel keeps the file, confirm removes it', async ({ 
   expect(await readDir(request, sandbox)).toEqual([]);
 });
 
+test('right-click menu: copy here and paste into another folder', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'dest' });
+  await seed(request, sandbox, 'note.txt', 'hello');
+  await open(page);
+  await row(page, 'note.txt').click({ button: 'right' });
+  const menu = page.getByTestId('context-menu');
+  await expect(menu.getByRole('menuitem')).toHaveText(['Open', 'Download', 'Copy⌘C', 'Cut⌘X', 'Duplicate', 'RenameF2', 'Copy path', 'DeleteDel'].map((t) => (process.platform === 'darwin' ? t : t.replace('⌘', 'Ctrl+'))));
+  await menu.getByRole('menuitem', { name: 'Copy', exact: false }).first().click();
+  await expect(menu).toBeHidden();
+  await expect(page.getByTestId('clip-bar')).toContainText('1 item to copy');
+
+  await row(page, 'dest').dblclick();
+  await expect(page.getByTestId('breadcrumb')).toContainText('dest');
+  await page.getByRole('button', { name: 'Paste here' }).click();
+  await expect(row(page, 'note.txt')).toBeVisible();
+  expect((await download(request, [sandbox, 'dest', 'note.txt'].join(sep))).toString()).toBe('hello');
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['dest', 'note.txt']);
+  await expect(page.getByTestId('clip-bar')).toBeVisible(); // a copy can be pasted again
+
+  await page.getByRole('button', { name: 'Paste here' }).click(); // same name: asks
+  await page.getByTestId('conflict').getByRole('button', { name: 'Keep both' }).click();
+  await expect(row(page, 'note (1).txt')).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel paste' }).click();
+  await expect(page.getByTestId('clip-bar')).toBeHidden();
+});
+
+test('cut and paste with the keyboard moves items, and asks before replacing', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'dest' });
+  await seed(request, sandbox, 'a.txt', 'new a');
+  await seed(request, sandbox, 'b.txt', 'b');
+  await seed(request, sandbox + sep + 'dest', 'a.txt', 'old a');
+  await open(page);
+  const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await row(page, 'a.txt').getByRole('checkbox').check();
+  await row(page, 'b.txt').getByRole('checkbox').check();
+  await page.keyboard.press(`${mod}+x`);
+  await expect(page.getByTestId('clip-bar')).toContainText('2 items to move');
+  await expect(row(page, 'a.txt')).toHaveClass(/is-cut/);
+
+  await open(page, sandbox + sep + 'dest');
+  await page.keyboard.press(`${mod}+v`);
+  const dlg = page.getByTestId('conflict');
+  await expect(dlg.getByRole('heading')).toHaveText('“a.txt” already exists');
+  await dlg.getByRole('button', { name: 'Replace' }).click();
+  await expect(row(page, 'b.txt')).toBeVisible();
+  await expect(page.getByTestId('clip-bar')).toBeHidden(); // a move is pasted once
+  expect((await readDir(request, sandbox)).map((e) => e.name)).toEqual(['dest']);
+  expect((await readDir(request, sandbox + sep + 'dest')).map((e) => e.name).sort()).toEqual(['a.txt', 'b.txt']);
+  expect((await download(request, [sandbox, 'dest', 'a.txt'].join(sep))).toString()).toBe('new a');
+});
+
+test('right-click menu: rename, duplicate, delete, paste into a folder, and the empty-space menu', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'box' });
+  await seed(request, sandbox, 'one.txt', '1');
+  await open(page);
+  const menu = page.getByTestId('context-menu');
+
+  await row(page, 'one.txt').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Duplicate' }).click();
+  await expect(row(page, 'one (1).txt')).toBeVisible();
+
+  await row(page, 'one (1).txt').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Rename' }).click();
+  await page.getByLabel('New name').fill('two.txt');
+  await page.keyboard.press('Enter');
+  await expect(row(page, 'two.txt')).toBeVisible();
+
+  // copy, then paste straight into a folder from its own menu
+  await row(page, 'two.txt').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: /^Copy/ }).first().click();
+  await row(page, 'box').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Paste into this folder' }).click();
+  await expect.poll(async () => (await readDir(request, sandbox + sep + 'box')).map((e) => e.name)).toEqual(['two.txt']);
+
+  // right-click on a selected item acts on the whole selection
+  await row(page, 'one.txt').getByRole('checkbox').check();
+  await row(page, 'two.txt').getByRole('checkbox').check();
+  await row(page, 'two.txt').click({ button: 'right' });
+  await expect(menu.getByRole('menuitem', { name: 'Delete 2 items' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Rename' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(page.getByTestId('selection-count')).toHaveText('2 selected'); // Escape only closed the menu
+  await row(page, 'two.txt').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Delete 2 items' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).last().click();
+  await expect(rows(page)).toHaveCount(1);
+
+  // empty space: folder actions
+  await page.locator('#content').click({ button: 'right', position: { x: 300, y: 300 } });
+  await expect(menu.getByRole('menuitem')).toHaveText([/^Paste 1 item/, 'New folder', 'Upload files', 'Upload folder', /^Select all/, 'Refresh']);
+  await menu.getByRole('menuitem', { name: 'New folder' }).click();
+  await page.getByLabel('Folder name').fill('made from menu');
+  await page.keyboard.press('Enter');
+  await expect(row(page, 'made from menu')).toBeVisible();
+  // the menu always fits on screen
+  const vp = page.viewportSize();
+  const list = await page.locator('#content').boundingBox();
+  await page.mouse.click(list.x + list.width - 4, list.y + list.height - 4, { button: 'right' });
+  const box = await menu.boundingBox();
+  expect(box.x + box.width).toBeLessThanOrEqual(vp.width);
+  expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
+});
+
 test('previews images and text; other files download', async ({ page, request }) => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
   await request.post(`/api/upload?${new URLSearchParams({ path: sandbox, name: 'dot.png', id: 'pngseed01', offset: 0, total: png.length })}`, { data: png, headers: { 'Content-Type': 'application/octet-stream' } });
@@ -425,6 +592,54 @@ test('long text files are cut with a note and a way to get the rest', async ({ p
   await expect(page.locator('.preview-note')).toContainText('first 5,000 lines');
 });
 
+test('videos show a frame of themselves as a thumbnail; broken ones keep the icon', async ({ page, request }) => {
+  await open(page);
+  // a real 1.5 s red video, recorded by the browser itself
+  const b64 = await page.evaluate(async () => {
+    const c = Object.assign(document.createElement('canvas'), { width: 160, height: 90 });
+    const g = c.getContext('2d');
+    const rec = new MediaRecorder(c.captureStream(25), { mimeType: 'video/webm' });
+    const chunks = [];
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    const paint = setInterval(() => { g.fillStyle = '#e00000'; g.fillRect(0, 0, 160, 90); }, 20);
+    rec.start();
+    await new Promise((r) => setTimeout(r, 1500));
+    rec.stop();
+    await new Promise((r) => { rec.onstop = r; });
+    clearInterval(paint);
+    const buf = new Uint8Array(await new Blob(chunks).arrayBuffer());
+    let bin = '';
+    for (const x of buf) bin += String.fromCharCode(x);
+    return btoa(bin);
+  });
+  const video = Buffer.from(b64, 'base64');
+  await request.post(`/api/upload?${new URLSearchParams({ path: sandbox, name: 'clip.webm', id: 'seedvideo1', offset: 0, total: video.length })}`,
+    { data: video, headers: { 'Content-Type': 'application/octet-stream' } });
+  await seed(request, sandbox, 'broken.mp4', 'this is not really a video');
+  await page.reload();
+
+  const centre = (img) => img.evaluate((el) => {
+    const c = Object.assign(document.createElement('canvas'), { width: el.naturalWidth, height: el.naturalHeight });
+    const g = c.getContext('2d');
+    g.drawImage(el, 0, 0);
+    return [...g.getImageData(c.width >> 1, c.height >> 1, 1, 1).data.slice(0, 3)];
+  });
+  const thumb = row(page, 'clip.webm').locator('.vthumb img');
+  await expect(thumb).toBeVisible({ timeout: 15_000 });
+  const [r, gr, bl] = await centre(thumb);
+  expect(r).toBeGreaterThan(180); // the frame really is the red video
+  expect(gr + bl).toBeLessThan(120);
+  await expect(row(page, 'broken.mp4').locator('.badge.kind-video')).toBeVisible();
+  await expect(row(page, 'broken.mp4').locator('.vthumb')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Switch view' }).click(); // grid: the frame fills the tile, made once and reused
+  await expect(row(page, 'clip.webm').locator('.tile .vthumb img')).toBeVisible();
+  const box = await row(page, 'clip.webm').locator('.tile .vthumb img').boundingBox();
+  const tile = await row(page, 'clip.webm').locator('.tile').boundingBox();
+  expect(Math.round(box.width)).toBe(Math.round(tile.width));
+  await page.getByRole('button', { name: 'Switch view' }).click();
+});
+
 test('plays video and audio inline, and says so when a format cannot play', async ({ page, request }) => {
   await seed(request, sandbox, 'broken.mp4', 'this is not really a video');
   await open(page);
@@ -479,13 +694,33 @@ test.describe('on a phone', () => {
     expect(box.y + box.height).toBeCloseTo(844, 0); // sits at the bottom edge
     expect(box.x).toBe(0);
     expect(box.width).toBe(390);
-    for (const name of ['Download', 'Rename', 'Delete', 'Clear selection']) {
+    for (const name of ['Download', 'Rename', 'More actions', 'Delete', 'Clear selection']) {
       const b = await bar.getByRole('button', { name, exact: true }).boundingBox();
       expect(b.width, `${name} is easy to tap`).toBeGreaterThanOrEqual(40);
       expect(b.height).toBeGreaterThanOrEqual(40);
     }
     await page.getByRole('button', { name: 'Clear selection' }).tap();
     await expect(bar).toBeHidden();
+  });
+
+  test('the ⋯ button on a row opens the actions menu, which fits the screen', async ({ page, request }) => {
+    await post(request, '/api/mkdir', { path: sandbox, name: 'folder' });
+    await seed(request, sandbox, 'one.txt', '1');
+    await open(page);
+    await row(page, 'one.txt').getByRole('button', { name: 'More actions for one.txt' }).tap();
+    const menu = page.getByTestId('context-menu');
+    await expect(menu).toBeVisible();
+    const box = await menu.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+    expect(box.y + box.height).toBeLessThanOrEqual(844);
+    await menu.getByRole('menuitem', { name: 'Cut' }).tap();
+    await row(page, 'folder').tap();
+    await expect(page.getByTestId('breadcrumb')).toContainText('folder');
+    await page.getByRole('button', { name: 'Paste here' }).tap();
+    await expect(row(page, 'one.txt')).toBeVisible();
+    expect((await readDir(request, sandbox)).map((e) => e.name)).toEqual(['folder']);
+    expect(await noSidewaysScroll(page)).toBe(true);
   });
 
   test('filtering, grid view, long names and the viewer all fit', async ({ page, request }) => {

@@ -3,7 +3,7 @@
  *
  * A zero-dependency file manager for any machine that can run Node.js.
  * Browse folders, upload (chunked, resumable), download, ZIP, rename,
- * create folders and delete. Everything is plain Node: no npm install.
+ * copy, move, create folders and delete. Everything is plain Node: no npm install.
  *
  *   PORT       port to listen on            (default 3999)
  *   HOST       address to listen on         (default 0.0.0.0)
@@ -136,6 +136,7 @@ function fsError(err) {
   if (err.code === 'EEXIST') return new HttpError(409, 'Already exists');
   if (err.code === 'ENOSPC') return new HttpError(507, 'No space left on the device');
   if (err.code === 'ENOTEMPTY') return new HttpError(409, 'Folder is not empty');
+  if (String(err.code).startsWith('ERR_FS_CP_')) return new HttpError(409, err.message); // e.g. a file and a folder with the same name inside a merge
   return err;
 }
 
@@ -307,6 +308,60 @@ async function apiDelete(req) {
   }
   for (const t of targets) await fsp.rm(t, { recursive: true });
   return { ok: true, deleted: targets.length };
+}
+
+// Copy or move items into a folder. A name that is already there gets " (1)"
+// unless the item says mode: "replace"; a folder is then merged (files with the
+// same name are replaced, the rest are kept), never deleted first.
+async function apiPaste(req) {
+  const body = await readJson(req);
+  const op = body.op;
+  if (op !== 'copy' && op !== 'move') throw new HttpError(400, 'Unknown operation');
+  const dest = resolvePath(body.dest);
+  if (!(await fsp.stat(dest)).isDirectory()) throw new HttpError(400, 'Not a folder');
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length) throw new HttpError(400, 'Nothing to paste');
+  const names = [];
+  for (const item of items) {
+    const from = resolvePath(item && item.path);
+    const name = path.basename(from);
+    if (path.dirname(from) === from || (op === 'move' && (from === HOME || from === ROOT))) {
+      throw new HttpError(403, `This folder cannot be ${op === 'move' ? 'moved' : 'copied'}`);
+    }
+    if (dest === from || dest.startsWith(from + path.sep)) throw new HttpError(400, `“${name}” cannot go inside itself`);
+    const src = await fsp.stat(from);
+    let to = path.join(dest, name);
+    if (to === from) {
+      if (op === 'move') { names.push(name); continue; } // already here
+      to = await uniquePath(to); // copy into its own folder: a duplicate
+    } else {
+      const existing = await fsp.stat(to).catch(() => null);
+      if (existing && item.mode !== 'replace') {
+        to = await uniquePath(to);
+      } else if (existing) {
+        if (existing.isDirectory() !== src.isDirectory()) {
+          throw new HttpError(409, `“${name}” is a ${src.isDirectory() ? 'folder' : 'file'} and cannot replace a ${existing.isDirectory() ? 'folder' : 'file'}`);
+        }
+        if (from.startsWith(to + path.sep)) throw new HttpError(400, `“${name}” cannot replace a folder it is inside`);
+      }
+    }
+    const merge = src.isDirectory() && fs.existsSync(to);
+    let moved = false;
+    if (op === 'move' && !merge) {
+      try {
+        await fsp.rename(from, to);
+        moved = true;
+      } catch (err) {
+        if (err.code !== 'EXDEV') throw err; // another disk: copy, then remove
+      }
+    }
+    if (!moved) {
+      await fsp.cp(from, to, { recursive: true, force: true, preserveTimestamps: true });
+      if (op === 'move') await fsp.rm(from, { recursive: true });
+    }
+    names.push(path.basename(to));
+  }
+  return { ok: true, names };
 }
 
 // ---------------------------------------------------------------------------
@@ -620,7 +675,9 @@ async function apiZip(req, res) {
 //
 // Each chunk is POSTed with ?path=<folder>&name=<relative file name>&id=<upload id>
 // &offset=<bytes already sent>&total=<file size>. Data goes to "<name>.<id>.part"
-// and is renamed to the real name (never overwriting) when the last byte arrives.
+// and is renamed to the real name when the last byte arrives. A name that is
+// already taken gets " (1)", unless &mode=replace, which swaps the old file out
+// only at that last step (so a failed upload leaves it untouched).
 // ---------------------------------------------------------------------------
 
 function uploadTarget(query) {
@@ -675,7 +732,12 @@ async function apiUpload(req, res, query) {
   }
   if (offset + received >= total) {
     openParts.delete(part);
-    const target = await uniquePath(final);
+    let target = final;
+    if (query.mode !== 'replace') target = await uniquePath(final);
+    else if ((await fsp.stat(final).catch(() => null))?.isDirectory()) {
+      await fsp.rm(part, { force: true });
+      throw new HttpError(409, 'A folder with this name is already there');
+    }
     await fsp.rename(part, target);
     return { done: true, name: path.basename(target), size: offset + received };
   }
@@ -868,6 +930,7 @@ const server = http.createServer(async (req, res) => {
       case 'POST /api/mkdir': return sendJson(res, 200, await apiMkdir(req));
       case 'POST /api/rename': return sendJson(res, 200, await apiRename(req));
       case 'POST /api/delete': return sendJson(res, 200, await apiDelete(req));
+      case 'POST /api/paste': return sendJson(res, 200, await apiPaste(req));
       case 'GET /api/download': return await apiDownload(req, res, query);
       case 'POST /api/zip': return await apiZip(req, res);
       case 'POST /api/zip-plan': return sendJson(res, 200, await apiZipPlan(req));

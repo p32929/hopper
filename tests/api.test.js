@@ -19,8 +19,8 @@ const remote = Boolean(process.env.BASE_URL);
 const json = (url, body) => fetch(base + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const list = async (p) => (await fetch(`${base}/api/list?path=${encodeURIComponent(p)}`)).json();
 const names = async (p) => (await list(p)).entries.map((e) => e.name).sort();
-const upload = (p, name, id, offset, total, body) =>
-  fetch(`${base}/api/upload?${new URLSearchParams({ path: p, name, id, offset, total })}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
+const upload = (p, name, id, offset, total, body, mode) =>
+  fetch(`${base}/api/upload?${new URLSearchParams({ path: p, name, id, offset, total, ...(mode && { mode }) })}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
 
 before(async () => {
   if (!remote) {
@@ -97,6 +97,24 @@ test('single-request upload, then a clash is renamed, never overwritten', async 
   const dl = await fetch(`${base}/api/download?path=${encodeURIComponent(path.join(dir, 'hello.txt'))}`);
   assert.equal(await dl.text(), 'hello');
   assert.deepEqual(await names(dir), ['hello (1).txt', 'hello.txt']);
+});
+
+test('mode=replace swaps the old file out, only once the upload is complete', async () => {
+  const dir = path.join(sandbox, 'rep');
+  await json('/api/mkdir', { path: sandbox, name: 'rep' });
+  await upload(dir, 'a.txt', 'idrep0001', 0, 3, 'old');
+  const rep = (id, offset, total, body) => upload(dir, 'a.txt', id, offset, total, body, 'replace');
+  assert.equal((await (await rep('idrep0002', 0, 6, 'new')).json()).done, false);
+  const read = async () => (await fetch(`${base}/api/download?path=${encodeURIComponent(path.join(dir, 'a.txt'))}`)).text();
+  assert.equal(await read(), 'old', 'half-way through, the old file is still there');
+  const done = await (await rep('idrep0002', 3, 6, 'NEW')).json();
+  assert.deepEqual([done.done, done.name], [true, 'a.txt']);
+  assert.equal(await read(), 'newNEW');
+  assert.deepEqual(await names(dir), ['a.txt']);
+  await json('/api/mkdir', { path: dir, name: 'folder' });
+  const clash = await upload(dir, 'folder', 'idrep0003', 0, 1, 'x', 'replace');
+  assert.equal(clash.status, 409, 'a file never replaces a folder');
+  assert.deepEqual(await names(dir), ['a.txt', 'folder']);
 });
 
 test('chunked upload keeps every byte, even for an empty file', async () => {
@@ -329,4 +347,74 @@ test('FM_ROOT keeps everything inside the chosen folder', { skip: remote && 'nee
   fs.symlinkSync(os.tmpdir(), path.join(root, 'link-out'));
   assert.equal((await fetch(`${base}/api/list?path=${encodeURIComponent(path.join(root, 'link-out'))}`)).status, 403, 'symlink out of the root');
   assert.equal((await fetch(`${base}/api/list?path=${encodeURIComponent(root)}`)).status, 200);
+});
+
+test('paste copies and moves files and folders, and never overwrites unless asked', async () => {
+  const dir = path.join(sandbox, 'paste');
+  const a = path.join(dir, 'a');
+  const b = path.join(dir, 'b');
+  await json('/api/mkdir', { path: sandbox, name: 'paste/a/sub', parents: true });
+  await json('/api/mkdir', { path: dir, name: 'b' });
+  await upload(a, 'one.txt', 'idpaste01', 0, 3, 'one');
+  await upload(path.join(a, 'sub'), 'deep.txt', 'idpaste02', 0, 4, 'deep');
+  const paste = async (op, dest, items) => (await json('/api/paste', { op, dest, items })).json();
+  const read = async (p) => (await fetch(`${base}/api/download?path=${encodeURIComponent(p)}`)).text();
+
+  assert.deepEqual((await paste('copy', b, [{ path: path.join(a, 'one.txt') }, { path: path.join(a, 'sub') }])).names, ['one.txt', 'sub']);
+  assert.equal(await read(path.join(b, 'sub', 'deep.txt')), 'deep');
+  assert.deepEqual(await names(a), ['one.txt', 'sub'], 'copy leaves the originals');
+  assert.deepEqual((await paste('copy', b, [{ path: path.join(a, 'one.txt') }])).names, ['one (1).txt'], 'a clash gets (1)');
+  assert.deepEqual((await paste('copy', a, [{ path: path.join(a, 'one.txt') }])).names, ['one (1).txt'], 'copy into its own folder duplicates');
+
+  await upload(a, 'two.txt', 'idpaste03', 0, 3, 'two');
+  await upload(b, 'two.txt', 'idpaste04', 0, 3, 'old');
+  assert.deepEqual((await paste('copy', b, [{ path: path.join(a, 'two.txt'), mode: 'replace' }])).names, ['two.txt']);
+  assert.equal(await read(path.join(b, 'two.txt')), 'two', 'replace overwrites a file');
+
+  // a folder with mode "replace" is merged: new files go in, same names are replaced, the rest stays
+  await upload(path.join(a, 'sub'), 'deep.txt', 'idpaste05', 0, 4, 'DEEP', 'replace');
+  await upload(path.join(a, 'sub'), 'new.txt', 'idpaste06', 0, 3, 'new');
+  await upload(path.join(b, 'sub'), 'keep.txt', 'idpaste07', 0, 4, 'keep');
+  assert.deepEqual((await paste('move', b, [{ path: path.join(a, 'sub'), mode: 'replace' }])).names, ['sub']);
+  assert.deepEqual(await names(path.join(b, 'sub')), ['deep.txt', 'keep.txt', 'new.txt']);
+  assert.equal(await read(path.join(b, 'sub', 'deep.txt')), 'DEEP');
+  assert.ok(!(await names(a)).includes('sub'), 'move removes the source');
+
+  assert.deepEqual((await paste('move', b, [{ path: path.join(a, 'one.txt') }])).names, ['one (2).txt'], 'a moved clash gets a free name');
+  assert.ok(!(await names(a)).includes('one.txt'));
+  assert.equal(await read(path.join(b, 'one (2).txt')), 'one');
+  assert.deepEqual((await paste('move', b, [{ path: path.join(b, 'two.txt') }])).names, ['two.txt'], 'moving into its own folder changes nothing');
+  assert.deepEqual(await names(b), ['one (1).txt', 'one (2).txt', 'one.txt', 'sub', 'two.txt']);
+});
+
+test('paste refuses impossible or unsafe requests', async () => {
+  const dir = path.join(sandbox, 'paste2');
+  await json('/api/mkdir', { path: sandbox, name: 'paste2/inner', parents: true });
+  await upload(sandbox, 'paste2-file.txt', 'idpaste10', 0, 1, 'x');
+  await json('/api/mkdir', { path: sandbox, name: 'paste2-dest/paste2-file.txt', parents: true });
+  const info = await (await fetch(`${base}/api/info`)).json();
+  const paste = (op, dest, items) => json('/api/paste', { op, dest, items });
+  assert.equal((await paste('move', path.join(dir, 'inner'), [{ path: dir }])).status, 400, 'into itself');
+  assert.equal((await paste('copy', dir, [{ path: dir }])).status, 400, 'into itself');
+  assert.equal((await paste('copy', path.join(sandbox, 'paste2-dest'), [{ path: path.join(sandbox, 'paste2-file.txt'), mode: 'replace' }])).status, 409, 'a file cannot replace a folder');
+  assert.equal((await paste('move', dir, [{ path: info.home }])).status, 403, 'home cannot be moved');
+  assert.equal((await paste('copy', dir, [{ path: info.sep }])).status, 403, 'the disk cannot be copied');
+  assert.equal((await paste('rename', dir, [{ path: dir }])).status, 400);
+  assert.equal((await paste('copy', dir, [])).status, 400);
+  assert.equal((await paste('copy', path.join(sandbox, 'paste2-file.txt'), [{ path: dir }])).status, 400, 'destination must be a folder');
+  if (!remote) {
+    assert.equal((await paste('copy', os.tmpdir(), [{ path: dir }])).status, 403, 'outside FM_ROOT');
+    assert.equal((await paste('copy', dir, [{ path: os.tmpdir() }])).status, 403, 'outside FM_ROOT');
+  }
+  // merging where a file meets a folder deeper inside gives a clear message, not a server error
+  await json('/api/mkdir', { path: sandbox, name: 'm1/x/inside', parents: true });
+  await json('/api/mkdir', { path: sandbox, name: 'm2', parents: true });
+  await upload(path.join(sandbox, 'm2'), 'inside', 'idpaste11', 0, 1, 'f');
+  await json('/api/mkdir', { path: sandbox, name: 'm3/x', parents: true });
+  await upload(path.join(sandbox, 'm3', 'x'), 'inside', 'idpaste12', 0, 1, 'f');
+  assert.equal((await paste('copy', path.join(sandbox, 'm3'), [{ path: path.join(sandbox, 'm1', 'x'), mode: 'replace' }])).status, 409);
+  // folder replacing the folder it sits in would delete itself
+  await json('/api/mkdir', { path: sandbox, name: 'loop/loop', parents: true });
+  assert.equal((await paste('move', sandbox, [{ path: path.join(sandbox, 'loop', 'loop'), mode: 'replace' }])).status, 400);
+  assert.deepEqual(await names(path.join(sandbox, 'loop')), ['loop']);
 });
