@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * File Manager Server
  *
@@ -9,6 +10,7 @@
  *   HOST       address to listen on         (default 0.0.0.0)
  *   FM_ROOT    lock the manager to a folder (default: whole machine)
  *   FM_PASSWORD  ask for this password before showing anything (or: --password=...)
+ *   Flags --port, --root, --host also work (see: hopper --help)
  *   FM_TRUST_PROXY=1  behind a reverse proxy: take the visitor's address from X-Forwarded-For
  *
  * Without a password there is NO login. Run it only on a network you trust.
@@ -26,18 +28,31 @@ const { pipeline } = require('stream/promises');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const VERSION = require('./package.json').version;
-const ROOT = process.env.FM_ROOT ? path.resolve(process.env.FM_ROOT) : null;
+const ROOT_DIR = arg('root') ?? process.env.FM_ROOT;
+const ROOT = ROOT_DIR ? path.resolve(ROOT_DIR) : null;
 const HOME = ROOT || os.homedir();
 
-function passwordFromArgs() {
+// --name=value or --name value
+function arg(name) {
   const args = process.argv.slice(2);
   for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith('--password=')) return args[i].slice('--password='.length);
-    if (args[i] === '--password') return args[i + 1] || '';
+    if (args[i].startsWith(`--${name}=`)) return args[i].slice(name.length + 3);
+    if (args[i] === `--${name}`) return args[i + 1] || '';
   }
   return undefined;
 }
-const PASSWORD = passwordFromArgs() ?? process.env.FM_PASSWORD ?? '';
+if (require.main === module && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log(`hopper ${require('./package.json').version}: a web file manager
+
+Usage: hopper [--port 3999] [--root /folder] [--password secret]
+
+  --port       port to listen on (or PORT, default 3999)
+  --root       lock the manager to a folder (or FM_ROOT, default whole machine)
+  --password   ask for this password (or FM_PASSWORD, default none)
+  --host       address to listen on (or HOST, default 0.0.0.0)`);
+  process.exit(0);
+}
+const PASSWORD = arg('password') ?? process.env.FM_PASSWORD ?? '';
 const TRUST_PROXY = Boolean(process.env.FM_TRUST_PROXY);
 const MAX_WRONG = 5;
 const BLOCK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -955,7 +970,7 @@ const server = http.createServer(async (req, res) => {
 server.requestTimeout = 0; // a big upload chunk on a slow link may take longer than the 5 min default
 server.headersTimeout = 60_000;
 
-function start(port = process.env.PORT === undefined ? 3999 : Number(process.env.PORT), host = process.env.HOST || '0.0.0.0') {
+function start(port = Number(arg('port') ?? process.env.PORT ?? 3999), host = arg('host') || process.env.HOST || '0.0.0.0') {
   return new Promise((resolve) => {
     server.listen(port, host, () => {
       console.log(`Server running at http://localhost:${server.address().port}/`);

@@ -1,6 +1,6 @@
 # Hopper
 
-A clean, self-hosted web file manager with **zero dependencies**. Clone it, run it with Node.js, and you can browse, upload, download and organise files on that machine from any browser, on your computer or your phone.
+A clean, self-hosted web file manager with **zero dependencies**. Install it with one command (or clone it), run it with Node.js, and you can browse, upload, download and organise files on that machine from any browser, on your computer or your phone.
 
 **No third-party packages, so there is no supply chain to attack.** Other self-hosted file managers pull in dozens or hundreds of npm packages, and one hijacked package is enough to read every file on your server. Hopper uses only Node.js itself: nothing to `npm install` to run it, no `node_modules`, no CDN scripts. All the code that touches your files is in this repo.
 
@@ -28,7 +28,47 @@ A clean, self-hosted web file manager with **zero dependencies**. Clone it, run 
 7. Works well on **phones and tablets**.
 8. **Asks before overwriting:** when an upload or a paste meets a name that is already there, you choose **Replace** (for a folder: **Merge**), **Keep both** (`photo (1).jpg`) or **Skip**, for each item or all at once. A replaced file is only swapped out once the new one has fully arrived.
 
-## How to run it
+## Install
+
+**Option 1: one command, straight from GitHub (nothing is published to the npm registry).**
+
+1. Install it:
+
+```bash
+npm install -g https://github.com/p32929/hopper/archive/refs/heads/master.tar.gz
+```
+
+2. Run it:
+
+```bash
+hopper
+```
+
+3. Open `http://localhost:3999`. Press `Ctrl+C` to stop it.
+
+Set a password, port or folder with flags (or the settings below):
+
+```bash
+hopper --password 'something long' --port 8080 --root /srv/share
+```
+
+By default it can see the whole machine and starts in your home folder. Use `--root` to lock it to one folder. Run `hopper --help` for the list.
+
+To pin a version, use a release instead of `master`, for example:
+
+```bash
+npm install -g https://github.com/p32929/hopper/archive/refs/tags/v2.1.0.tar.gz
+```
+
+To update, run the same install command again. To remove it:
+
+```bash
+npm uninstall -g hopper
+```
+
+Or run it once without installing: `npx github:p32929/hopper`.
+
+**Option 2: clone and run.**
 
 ```bash
 git clone https://github.com/p32929/hopper.git
@@ -38,11 +78,13 @@ node server.js
 
 Then open `http://<server-ip>:3999`. Press `Ctrl+C` to stop it. Needs Node.js 18 or newer.
 
+## Settings
+
 | Setting | What it does | Default |
 | --- | --- | --- |
-| `PORT` | Port to listen on | `3999` |
-| `HOST` | Address to listen on (`127.0.0.1` = this machine only) | `0.0.0.0` |
-| `FM_ROOT` | Lock the manager to one folder (it cannot go above it) | the whole machine |
+| `PORT` (or `--port`) | Port to listen on | `3999` |
+| `HOST` (or `--host`) | Address to listen on (`127.0.0.1` = this machine only) | `0.0.0.0` |
+| `FM_ROOT` (or `--root`) | Lock the manager to one folder (it cannot go above it) | the whole machine |
 | `FM_PASSWORD` (or `--password=...`) | Ask for this password before showing anything | no password |
 | `FM_TRUST_PROXY` | Set to `1` behind a reverse proxy so the visitor's real address is used | off |
 
