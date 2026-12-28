@@ -118,6 +118,7 @@ Tips: use a long password, and put HTTPS in front of it (a reverse proxy such as
 2. **Names in an old text encoding** (not UTF-8, seen on old Linux disks) are listed, but cannot be opened, renamed or deleted from Hopper; it says so. Rename them on the server first, for example with `convmv`.
 3. **Your home folder, the `--root` folder and every folder above them** cannot be deleted, moved or renamed.
 4. **Unfinished uploads** are kept as hidden `.hopper-....part` files, so they can go on after a break. Old ones (6 hours) are removed when Hopper cleans up or their folder is opened.
+5. **Keys in a PDF preview:** after a click inside the PDF, the browser's own PDF viewer gets the keys, so you can type in a form or copy text. Move the mouse off the PDF and Escape and the arrow keys work for Hopper again.
 
 ## Tests
 

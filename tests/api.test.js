@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { readZip } = require('./zip');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 let base = process.env.BASE_URL;
 let child;
@@ -622,6 +623,19 @@ test('ZIP: dates after 2107, and big files that do not get smaller', local, asyn
   assert.equal(zip['zipodd/zeros.bin'].length, 1_500_000);
   assert.ok(buf.includes(noise), 'stored as it is');
   assert.ok(buf.length < 1_600_000, 'the other one is compressed');
+});
+
+test('ZIP: a big file is compressed in pieces and comes back the same', local, async () => {
+  const dir = await folder('zippieces');
+  const MB = 1024 * 1024;
+  const line = (i) => `${i} ${crypto.createHash('md5').update(String(i)).digest('hex')}\n`;
+  const text = Buffer.from(Array.from({ length: 200_000 }, (_, i) => line(i)).join('')); // 7.7 MB
+  const sizes = { 'one.txt': MB, 'over.txt': MB + 1, 'three.txt': 3 * MB, 'all.txt': text.length };
+  for (const [name, size] of Object.entries(sizes)) fs.writeFileSync(path.join(dir, name), text.subarray(0, size));
+  const { buf, zip } = await zipOf([dir]);
+  for (const [name, size] of Object.entries(sizes)) assert.ok(zip[`zippieces/${name}`].equals(text.subarray(0, size)), name);
+  const inOneGo = Object.values(sizes).reduce((sum, size) => sum + zlib.deflateRawSync(text.subarray(0, size)).length, 0);
+  assert.ok(buf.length < inOneGo * 1.01, 'as small as before');
 });
 
 test('downloads: empty files, odd ranges, HEAD, and carrying on only when the file is the same', async () => {

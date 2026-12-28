@@ -24,6 +24,7 @@ const path = require('path');
 const os = require('os');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { promisify } = require('util');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 
@@ -692,6 +693,32 @@ async function worthDeflating(file, size) {
   return zlib.deflateRawSync(piece.subarray(0, bytesRead), { level: 1 }).length < bytesRead * 0.95;
 }
 
+/**
+ * Compress a big file on several cores: each piece on its own, ended on a full byte so the pieces can simply be joined,
+ * and with the end of the piece before it as dictionary, so the result is as small as in one go.
+ */
+const PIECE = 1024 * 1024;
+async function* deflatePieces(source, seen) {
+  const deflate = promisify(zlib.deflateRaw);
+  const { Z_SYNC_FLUSH, Z_FINISH } = zlib.constants;
+  const busy = []; // at most 4 at a time: that is how many helper threads Node has
+  let dictionary;
+  try {
+    for await (const piece of source) {
+      seen(piece);
+      const job = deflate(piece, { finishFlush: Z_SYNC_FLUSH, dictionary });
+      job.catch(() => {}); // seen when its turn comes
+      busy.push(job);
+      dictionary = piece.subarray(-32 * 1024);
+      if (busy.length === 4) yield await busy.shift();
+    }
+    while (busy.length) yield await busy.shift();
+    yield await deflate(Buffer.alloc(0), { finishFlush: Z_FINISH });
+  } finally {
+    await Promise.allSettled(busy);
+  }
+}
+
 function zip64Extra(values) {
   const b = Buffer.alloc(4 + values.length * 8);
   b.writeUInt16LE(0x0001, 0);
@@ -781,10 +808,13 @@ async function streamZip(res, items) {
     let usize = 0;
     let csize = 0;
     if (!it.dir) {
-      const source = file ? file.createReadStream({ start: 0 }) : Readable.from([it.text]);
-      const deflate = method === 8 ? zlib.createDeflateRaw() : null;
-      source.on('data', (c) => { crc = crc32(c, crc); usize += c.length; });
+      const pieces = method === 8 && it.size > PIECE;
+      const source = file ? file.createReadStream({ start: 0, ...(pieces && { highWaterMark: PIECE }) }) : Readable.from([it.text]);
+      const deflate = method === 8 && !pieces ? zlib.createDeflateRaw() : null;
+      const seen = (c) => { crc = crc32(c, crc); usize += c.length; };
       let out = source;
+      if (pieces) out = deflatePieces(source, seen);
+      else source.on('data', seen);
       if (deflate) { source.on('error', (e) => deflate.destroy(e)); source.pipe(deflate); out = deflate; }
       try {
         for await (const c of out) {

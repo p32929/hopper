@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A wrong setting stops the start with one clear line. A mistyped or empty `--password` or `--root` used to start without protection.
 - Partial files are now called `.hopper-<id>.part`, and old ones are removed also after a restart.
 - The sign-in cookie has the port in its name, so two Hoppers on one address no longer sign each other out. You need to sign in once more after updating.
-- Big folders open much faster, and ticking a file in them is immediate. Big files that do not get smaller are no longer compressed in a ZIP.
+- Big folders open much faster, and ticking a file in them is immediate. Big files that do not get smaller are no longer compressed in a ZIP, and the others are compressed on several processor cores at once.
 - On tablets the grid shows only the ⋯ button, so the picture stays visible. Long paths on small screens start with a "…" button.
 - Back closes an open preview.
 
