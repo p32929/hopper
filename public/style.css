@@ -425,7 +425,7 @@ button, a, .row, .place { -webkit-tap-highlight-color: transparent; touch-action
   .row-actions .icon-btn { width: 40px; height: 40px; }
   .listing.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 10px; }
   .listing.grid .row { height: auto; }
-  .listing.grid .check { opacity: 1; top: 6px; left: 6px; background: var(--surface); }
+  .listing.grid .check { opacity: 1; top: 6px; left: 6px; }
   .listing.grid .row-actions { top: 4px; right: 4px; }
   .listing.grid .row-actions .icon-btn { width: 36px; height: 36px; }
   .listing.grid .tile { height: 96px; }

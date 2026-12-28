@@ -1168,6 +1168,239 @@ test('a folder with many files opens quickly, and ticking one does not draw it a
   expect(await page.locator('#content').evaluate((el) => el.scrollTop), 'a refresh keeps the place').toBe(90_000);
 });
 
+/** A folder "in" and the folder around it, both with an x.txt; the page came from the outer one and shows "in". */
+const twoFolders = async (page, request) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'in' });
+  await seed(request, sandbox, 'x.txt', 'outer');
+  await seed(request, sandbox + sep + 'in', 'x.txt', 'inner');
+  await open(page);
+  await row(page, 'in').click();
+  await expect(page).toHaveURL(/in$/);
+  await expect(row(page, 'x.txt')).toContainText('5 B');
+};
+const content = async (request, ...at) => (await download(request, [sandbox, ...at].join(sep))).toString();
+/** Makes the server answer slowly about one folder. */
+const slowly = (page, dir) => page.route((u) => u.pathname === '/api/list' && u.searchParams.get('path') === dir, async (r) => {
+  await new Promise((ok) => setTimeout(ok, 1200));
+  await r.continue().catch(() => {});
+});
+
+test('Back closes the menu of an item at once, also when the other folder is slow', async ({ page, request }) => {
+  await twoFolders(page, request);
+  for (const where of [row(page, 'x.txt'), page.locator('#content')]) {
+    await where.click({ button: 'right', position: { x: 200, y: 20 } });
+    await expect(page.getByTestId('context-menu')).toBeVisible();
+    await slowly(page, sandbox);
+    await page.goBack();
+    await expect(page.getByTestId('context-menu')).toHaveCount(0, { timeout: 700 });
+    await expect(row(page, 'in')).toBeVisible();
+    // opened while the next folder is still loading: gone when that folder appears
+    await slowly(page, sandbox + sep + 'in');
+    await row(page, 'in').click();
+    await row(page, 'x.txt').click({ button: 'right' });
+    await expect(page.getByTestId('context-menu')).toBeVisible();
+    await expect(page).toHaveURL(/in$/);
+    await expect(page.getByTestId('context-menu')).toHaveCount(0);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+// The menu closes on Back, so the test keeps hold of an entry and presses it later: it must still mean the folder it was made for
+for (const [label, check] of Object.entries({
+  Delete: async (page, request) => {
+    await page.locator('#dlg-ok').click();
+    await expect.poll(async () => (await readDir(request, sandbox + sep + 'in')).length).toBe(0);
+  },
+  Rename: async (page, request) => {
+    await page.getByLabel('New name').fill('new.txt');
+    await page.locator('#dlg-ok').click();
+    await expect.poll(async () => (await readDir(request, sandbox + sep + 'in')).map((e) => e.name)).toEqual(['new.txt']);
+  },
+  Duplicate: async (page, request) => {
+    await expect.poll(async () => (await readDir(request, sandbox + sep + 'in')).map((e) => e.name).sort()).toEqual(['x (1).txt', 'x.txt']);
+  },
+  Copy: async (page, request) => {
+    await post(request, '/api/mkdir', { path: sandbox, name: 'to' });
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await row(page, 'to').click();
+    await page.getByRole('button', { name: 'Paste here' }).click();
+    await expect(row(page, 'x.txt')).toBeVisible();
+    expect(await content(request, 'to', 'x.txt')).toBe('inner');
+    expect(await content(request, 'in', 'x.txt')).toBe('inner');
+  },
+  Cut: async (page, request) => {
+    await post(request, '/api/mkdir', { path: sandbox, name: 'to' });
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await row(page, 'to').click();
+    await page.getByRole('button', { name: 'Paste here' }).click();
+    await expect(row(page, 'x.txt')).toBeVisible();
+    expect(await content(request, 'to', 'x.txt')).toBe('inner');
+    expect(await readDir(request, sandbox + sep + 'in')).toEqual([]);
+  },
+  Download: async (page, request, came) => {
+    expect(fs.readFileSync(await (await came).path(), 'utf8')).toBe('inner');
+  },
+  Open: async (page) => {
+    await expect(page.getByTestId('code')).toHaveText('inner');
+  },
+  'Copy path': async (page) => {
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe([sandbox, 'in', 'x.txt'].join(sep));
+  },
+})) {
+  test(`a menu works on the folder it was opened on: ${label}`, async ({ page, request, context, browserName }) => {
+    if (browserName === 'chromium') await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    else test.skip(label === 'Copy path', 'only Chrome lets a test read the clipboard');
+    await twoFolders(page, request);
+    await row(page, 'x.txt').click({ button: 'right' });
+    const entry = await page.getByRole('menuitem', { name: new RegExp(`^${label}(?! path)`) }).elementHandle();
+    await page.goBack();
+    await expect(row(page, 'in')).toBeVisible();
+    const came = label === 'Download' ? page.waitForEvent('download') : null;
+    await entry.evaluate((el) => el.click());
+    await check(page, request, came);
+    expect(await content(request, 'x.txt'), 'the file with the same name in the other folder is untouched').toBe('outer');
+  });
+}
+
+test('the menu of the empty space works on the folder it was opened on: Paste, New folder, Upload', async ({ page, request }) => {
+  await twoFolders(page, request);
+  await seed(request, sandbox, 'clip.txt', 'c');
+  await page.goBack();
+  await expect(row(page, 'clip.txt')).toBeVisible();
+  await row(page, 'clip.txt').getByRole('checkbox').check();
+  await page.keyboard.press('ControlOrMeta+c');
+  await row(page, 'in').click();
+  await expect(page).toHaveURL(/in$/);
+  await page.locator('#content').click({ button: 'right', position: { x: 300, y: 300 } });
+  const [paste, make, upload] = await Promise.all(['Paste', 'New folder', 'Upload files'].map((n) => page.getByTestId('context-menu').getByRole('menuitem', { name: n }).elementHandle()));
+  await page.goBack();
+  await expect(row(page, 'clip.txt')).toBeVisible();
+  await paste.evaluate((el) => el.click());
+  await expect.poll(async () => (await readDir(request, sandbox + sep + 'in')).map((e) => e.name).sort()).toEqual(['clip.txt', 'x.txt']);
+  await make.evaluate((el) => el.click());
+  await page.getByLabel('Folder name').fill('made');
+  await page.locator('#dlg-ok').click();
+  await expect(page.locator('dialog')).toHaveCount(0);
+  const chooser = page.waitForEvent('filechooser');
+  await upload.evaluate((el) => el.click());
+  await (await chooser).setFiles({ name: 'up.txt', mimeType: 'text/plain', buffer: Buffer.from('u') });
+  await expect.poll(async () => (await readDir(request, sandbox + sep + 'in')).map((e) => e.name).sort()).toEqual(['clip.txt', 'made', 'up.txt', 'x.txt']);
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['clip.txt', 'in', 'x.txt']);
+});
+
+test('paste, new folder and upload wait for a folder that is still opening', async ({ page, request }) => {
+  for (const n of ['a', 'b', 'c', 'd']) await post(request, '/api/mkdir', { path: sandbox, name: n });
+  await seed(request, sandbox, '1.txt', '1');
+  const at = (n) => sandbox + sep + n;
+  const inside = async (n) => (await readDir(request, at(n))).map((e) => e.name);
+  await open(page);
+  await row(page, '1.txt').getByRole('checkbox').check();
+  await page.keyboard.press('ControlOrMeta+c');
+
+  await slowly(page, at('a'));
+  await row(page, 'a').click();
+  await page.keyboard.press('ControlOrMeta+v');
+  await expect(page.locator('.toast').filter({ hasText: 'Waiting for the folder' })).toBeVisible();
+  await expect(row(page, '1.txt')).toBeVisible();
+  await expect(page).toHaveURL(/a$/);
+  await expect.poll(() => inside('a')).toEqual(['1.txt']);
+
+  await open(page);
+  await slowly(page, at('b'));
+  await row(page, 'b').click();
+  await page.locator('#btn-newfolder').click();
+  await page.getByLabel('Folder name').fill('made');
+  await page.locator('#dlg-ok').click();
+  await expect.poll(() => inside('b')).toEqual(['made']);
+
+  await open(page);
+  await slowly(page, at('c'));
+  await row(page, 'c').click();
+  const chooser = page.waitForEvent('filechooser');
+  await page.locator('#btn-upload').click();
+  await (await chooser).setFiles({ name: 'up.txt', mimeType: 'text/plain', buffer: Buffer.from('u') });
+  await expect.poll(() => inside('c')).toEqual(['up.txt']);
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['1.txt', 'a', 'b', 'c', 'd']);
+
+  // the folder cannot be opened after all: nothing is pasted anywhere
+  await open(page);
+  await row(page, '1.txt').getByRole('checkbox').check();
+  await page.keyboard.press('ControlOrMeta+c');
+  await page.route((u) => u.searchParams.get('path') === at('d'), async (r) => {
+    await new Promise((ok) => setTimeout(ok, 500));
+    await r.fulfill({ status: 403, json: { error: 'Permission denied' } });
+  });
+  await row(page, 'd').click();
+  await page.keyboard.press('ControlOrMeta+v');
+  await expect(page.getByRole('alert')).toHaveText('Open a folder first');
+  expect((await readDir(request, sandbox)).length).toBe(5);
+  expect(await inside('d')).toEqual([]);
+});
+
+test('Back and Forward again while a folder is slow: the page stays with its address', async ({ page, request }) => {
+  await twoFolders(page, request);
+  await slowly(page, sandbox);
+  await page.goBack();
+  await page.goForward();
+  await page.waitForTimeout(1800);
+  await expect(page).toHaveURL(/in$/);
+  await expect(page.locator('.crumb').last()).toHaveText('in');
+});
+
+test('Enter on a row opens that file, not the one before it', async ({ page, request }) => {
+  for (const n of ['a.txt', 'b.txt', 'c.txt']) await seed(request, sandbox, n, `this is ${n}`);
+  await open(page);
+  for (const n of ['b.txt', 'a.txt']) {
+    await row(page, n).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('code')).toHaveText(`this is ${n}`);
+    await page.waitForTimeout(150);
+    await expect(page.locator('.preview-title strong')).toHaveText(n);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('preview')).toHaveCount(0);
+  }
+});
+
+test('the copy and cut keys work after a Shift-click; marked text elsewhere is copied as text', async ({ page, request }) => {
+  for (const n of ['1.txt', '2.txt', '3.txt']) await seed(request, sandbox, n, `text of ${n}`);
+  await open(page);
+  // Firefox marks the text of the rows on a Shift-click. Other browsers do not, so mark some first.
+  const range = async () => {
+    await row(page, '1.txt').getByRole('checkbox').click();
+    await page.evaluate(() => getSelection().selectAllChildren(document.getElementById('listing')));
+    await row(page, '3.txt').getByRole('checkbox').click({ modifiers: ['Shift'] });
+    await expect(page.getByTestId('selection-count')).toHaveText('3 selected');
+  };
+  for (const [key, text] of [['c', '3 items to copy'], ['x', '3 items to move']]) {
+    await range();
+    await page.keyboard.press(`ControlOrMeta+${key}`);
+    await expect(page.locator('#clip-text')).toHaveText(text);
+  }
+  await page.getByRole('button', { name: 'Cancel paste' }).click();
+
+  const copied = () => page.evaluate(() => new Promise((ok) => { document.addEventListener('copy', () => setTimeout(ok, 0, getSelection().toString()), { once: true }); }));
+  await range(); // files are ticked, then a text on the page is marked: the browser copies the text
+  await page.evaluate(() => getSelection().selectAllChildren(document.getElementById('status')));
+  let text = copied();
+  await page.keyboard.press('ControlOrMeta+c');
+  expect(await text).toContain('3 files');
+  await expect(page.getByTestId('clip-bar')).toBeHidden();
+
+  await page.getByLabel('Filter this folder').fill('txt');
+  await page.getByLabel('Filter this folder').selectText();
+  text = copied();
+  await page.keyboard.press('ControlOrMeta+c');
+  await text;
+  await expect(page.getByTestId('clip-bar')).toBeHidden();
+
+  await row(page, '2.txt').click();
+  await page.getByTestId('code').selectText();
+  text = copied();
+  await page.keyboard.press('ControlOrMeta+c');
+  expect(await text).toContain('text of 2.txt');
+  await expect(page.getByTestId('clip-bar')).toBeHidden();
+});
+
 test.describe('small screens', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
@@ -1198,6 +1431,37 @@ test.describe('small screens', () => {
     await page.goBack();
     await expect(page.getByTestId('preview')).toHaveCount(0);
     await expect(row(page, 'a.txt')).toBeVisible();
+  });
+
+  test('Back closes the drawer, the + sheet and the ⋯ menu', async ({ page, request }) => {
+    for (const [width, height] of [[390, 844], [820, 1180]]) {
+      await page.setViewportSize({ width, height });
+      if (width === 390) await twoFolders(page, request);
+      for (const [button, thing] of [['Open menu', '#scrim'], ['Add files or a folder', '#sheet'], ['More actions for x.txt', '.ctx-menu']]) {
+        await open(page, sandbox);
+        await row(page, 'in').click();
+        await expect(page).toHaveURL(/in$/);
+        await page.getByRole('button', { name: button }).click();
+        await expect(page.locator(thing)).toBeVisible();
+        await page.goBack();
+        await expect(page.locator(thing)).toBeHidden();
+        await expect(row(page, 'in')).toBeVisible();
+      }
+    }
+  });
+
+  test('the tick is visible in the grid, light and dark', async ({ page, request }) => {
+    for (const n of ['a.png', 'b.txt']) await seed(request, sandbox, n, 'x');
+    await open(page);
+    await page.getByRole('button', { name: 'Switch view' }).click();
+    await row(page, 'a.png').getByRole('checkbox').check();
+    const colour = (n) => row(page, n).getByRole('checkbox').evaluate((el) => getComputedStyle(el).backgroundColor);
+    const accent = () => page.locator('#btn-download').evaluate((el) => getComputedStyle(el).backgroundColor);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+      await expect.poll(() => colour('a.png')).toBe(await accent());
+      expect(await colour('b.txt')).not.toBe(await accent());
+    }
   });
 
   test('in a tablet grid the buttons do not cover the picture', async ({ page, request }) => {

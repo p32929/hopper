@@ -140,3 +140,64 @@ test('a server restart in the middle of an upload: sign in again, and it goes on
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('signed out in another tab: after the password the file opens by itself, whatever kind it is', async ({ page, context }) => {
+  await page.goto('/');
+  await fill(page, PASSWORD);
+  await expect(page.getByTestId('breadcrumb')).toBeVisible();
+  const later = new Set(['p.png', 'v.webm']); // no thumbnails of these yet, or the browser would show the files from its memory
+  await page.route('**/api/download?*', (r) => ([...later].some((n) => r.request().url().includes(n)) ? r.abort() : r.continue()));
+  const dir = await page.evaluate(async () => {
+    const { home } = await (await fetch('/api/info')).json();
+    const made = await (await fetch('/api/mkdir', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: home, name: `fm-again-${Date.now()}` }) })).json();
+    const c = Object.assign(document.createElement('canvas'), { width: 40, height: 40 });
+    const png = await new Promise((r) => { c.getContext('2d').fillRect(0, 0, 40, 40); c.toBlob(r); });
+    const rec = new MediaRecorder(c.captureStream(25)); // a real, short video
+    const chunks = [];
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    const paint = setInterval(() => c.getContext('2d').fillRect(0, 0, 40, 40), 20);
+    rec.start();
+    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => { rec.onstop = r; rec.stop(); });
+    clearInterval(paint);
+    const wav = new DataView(new ArrayBuffer(44 + 8000)); // one second of silence
+    const word = (at, w) => [...w].forEach((l, i) => wav.setUint8(at + i, l.charCodeAt(0)));
+    word(0, 'RIFF'); wav.setUint32(4, 8036, true); word(8, 'WAVEfmt '); wav.setUint32(16, 16, true); wav.setUint16(20, 1, true); wav.setUint16(22, 1, true);
+    wav.setUint32(24, 8000, true); wav.setUint32(28, 8000, true); wav.setUint16(32, 1, true); wav.setUint16(34, 8, true); word(36, 'data'); wav.setUint32(40, 8000, true);
+    const files = { 'n.txt': 'my notes', 'p.png': png, 'v.webm': new Blob(chunks), 's.wav': wav.buffer, 'd.pdf': '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>' };
+    for (const [name, body] of Object.entries(files)) {
+      await fetch(`/api/upload?${new URLSearchParams({ path: made.path, name, id: `again-${name.replace('.', '-')}`, offset: 0, total: new Blob([body]).size })}`, { method: 'POST', body });
+    }
+    location.hash = encodeURI(made.path);
+    return made.path;
+  });
+  const opened = {
+    'n.txt': () => expect(page.getByTestId('code')).toHaveText('my notes'),
+    'p.png': () => expect.poll(() => page.locator('.preview-body img').evaluate((el) => el.naturalWidth)).toBe(40),
+    'v.webm': () => expect.poll(() => page.locator('.preview-body video').evaluate((el) => el.readyState)).toBeGreaterThan(0),
+    's.wav': () => expect.poll(() => page.locator('.preview-body audio').evaluate((el) => el.readyState)).toBeGreaterThan(0),
+    'd.pdf': async () => {
+      await expect(page.locator('.preview-body iframe')).toBeVisible();
+      expect(await page.evaluate(async () => (await fetch(document.querySelector('.preview-body iframe').src)).headers.get('content-type'))).toBe('application/pdf');
+    },
+  };
+  for (const [name, check] of Object.entries(opened)) {
+    const file = page.locator(`[data-testid=row][data-name="${name}"]`);
+    await expect(file).toBeVisible();
+    await context.clearCookies({ name: /^fm_session/ });
+    if (name === 'p.png') await expect(file.locator('.badge')).toBeVisible();
+    later.delete(name);
+    await file.click();
+    const again = page.getByTestId('sign-in-again');
+    await expect(again, name).toBeVisible();
+    await again.getByLabel('Password').fill(PASSWORD);
+    await again.getByRole('button', { name: 'Unlock' }).click();
+    await expect(again).toHaveCount(0);
+    await check();
+    await expect(page.getByTestId('preview-fail')).toHaveCount(0);
+    if (name === 'p.png') await expect(file.locator('img')).toHaveCount(1); // and the thumbnail is there now
+    await page.getByRole('button', { name: 'Close preview' }).click();
+    await expect(page.getByTestId('preview')).toHaveCount(0);
+  }
+  await page.evaluate((p) => fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths: [p] }) }), dir);
+});

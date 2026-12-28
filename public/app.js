@@ -128,7 +128,11 @@
         h('button', { class: 'btn', type: 'button', onclick: () => close(false) }, 'Leave this page'),
         h('button', { class: 'btn primary', type: 'submit' }, 'Unlock')));
     }, 'sticky').then((ok) => {
-      if (ok) return;
+      if (ok) { // thumbnails that were refused get another chance
+        for (const [key, src] of videoThumbs) if (!src) videoThumbs.delete(key);
+        if (S.path) refresh();
+        return;
+      }
       location.reload();
       throw Object.assign(new Error('You are signed out'), { signedOut: true });
     }).finally(() => { signingIn = null; });
@@ -204,6 +208,7 @@
     } catch (err) { error = err; }
     if (leaving) await leaving;
     if (turn !== loads) return;
+    if (!keep) closeMenus(); // they were about the folder that was shown until now
     if (error && keep && error.network && !S.error) {
       toast('Cannot reach the server. This list may be out of date.', 'error');
       return;
@@ -231,8 +236,25 @@
 
   async function navigate(target, { push = true } = {}) {
     const mine = opening = load(target, { push });
+    mine.byAddress = !push;
     try { await mine; } finally { if (opening === mine) opening = null; }
   }
+
+  /**
+   * The folder to paste, upload or make a folder in, for buttons and keys. While another folder is still opening,
+   * that is the one: wait until it is there. null (and a message): it cannot be opened.
+   */
+  async function folderToUse() {
+    const slow = setTimeout(toast, 400, 'Waiting for the folder to open…');
+    while (opening) await opening;
+    clearTimeout(slow);
+    if (S.path && !S.error) return S.path;
+    toast('Open a folder first', 'error');
+    return null;
+  }
+
+  /** What is in a folder. */
+  const entriesOf = async (dir) => (dir === S.path && !S.error ? S.entries : (await api(`/api/list?${qs({ path: dir })}`)).entries);
 
   /** Reads this folder again; the filter, the ticked files and the scroll position stay. */
   const refresh = () => opening || load(S.path, { keep: true });
@@ -502,7 +524,7 @@
       const hiddenCount = S.entries.filter(isHidden).length;
       if (filtering) showEmpty('search', 'No matches', `Nothing in this folder matches "${S.filter.trim()}".`);
       else if (S.entries.length && !S.showHidden && hiddenCount === S.entries.length) showEmpty('eye', 'Only hidden files here', 'Use the eye button in the top bar to show them.');
-      else showEmpty('folder', 'This folder is empty', 'Drop files anywhere on this page, or use Upload files.', { label: 'Upload files', run: () => $('file-input').click() });
+      else showEmpty('folder', 'This folder is empty', 'Drop files anywhere on this page, or use Upload files.', { label: 'Upload files', run: () => pickFiles('file-input') });
       return;
     }
 
@@ -532,6 +554,7 @@
     }
     tickSelectAll(visibleEntries());
     renderActions();
+    getSelection().removeAllRanges(); // Firefox marks text on a Shift-click, and the copy key would then copy that text
   }
 
   function clearSelection() {
@@ -617,7 +640,11 @@
       tabindex: '0',
       data: { testid: 'row', name: e.name, type: e.type, path: full },
       onclick: () => openEntry(e),
-      onkeydown: (ev) => { if (ev.key === 'Enter' && ev.target === row) openEntry(e); },
+      onkeydown: (ev) => {
+        if (ev.key !== 'Enter' || ev.target !== row) return;
+        ev.preventDefault(); // or the same key press also works the button that gets the focus next
+        openEntry(e);
+      },
     }, check, nameCell, h('span', { class: 'muted modified' }, formatDate(e.modified)), h('span', { class: 'size' }, isDir ? '—' : formatSize(e.size)), actions);
     return row;
   }
@@ -776,11 +803,12 @@
   // ------------------------------------------------------------------
   // File operations
   // ------------------------------------------------------------------
-  function openEntry(e) {
-    if (e.type === 'dir') return navigate(join(S.path, e.name));
+  // `dir` is the folder an item is in. A menu passes the folder it was opened on; that is never looked up later.
+  function openEntry(e, dir = S.path) {
+    if (e.type === 'dir') return navigate(join(dir, e.name));
     if (e.broken) return toast(e.why || 'This item cannot be opened', 'error');
-    if (e.preview) return openPreview(e);
-    return downloadEntries([e]);
+    if (e.preview) return openPreview(e, dir);
+    return downloadEntries([e], dir);
   }
 
   // ---- previews: images, video, audio, PDF and any text or code file ----
@@ -878,45 +906,51 @@
   }
 
   async function renderPreview(entry, body, ctx) {
+    const began = Date.now();
+    const current = () => ctx.entry === entry && body.isConnected; // false: the user moved on
+    ctx.media?.pause();
+    ctx.media = null;
     body.replaceChildren();
     const full = join(ctx.dir, entry.name);
     const url = downloadUrl(full, true);
     const fail = (msg) => body.replaceChildren(h('div', { class: 'preview-msg', 'data-testid': 'preview-fail' },
       h('strong', {}, msg), h('a', { class: 'btn primary', href: downloadUrl(full), onclick: (e) => { e.preventDefault(); downloadEntries([entry], ctx.dir); } }, icon('download'), 'Download')));
-    const failMedia = async (msg) => {
-      const why = await whyNot(url).catch(() => '');
-      if (ctx.entry === entry) fail(why || msg);
+    const explain = async (msg) => {
+      const why = await whyNot(url).catch(() => ''); // asks for the password when the sign-in has ended
+      if (!current()) return;
+      if (!why && signedInAt >= began) renderPreview(entry, body, ctx); // that was the only problem: open it now
+      else fail(why || msg);
     };
 
     if (entry.preview === 'image') {
       const img = h('img', { src: url, alt: entry.name });
-      img.addEventListener('error', () => failMedia("This image can't be shown in the browser."));
+      img.addEventListener('error', () => explain("This image can't be shown in the browser."));
       body.append(img);
     } else if (entry.preview === 'video' || entry.preview === 'audio') {
       const media = h(entry.preview, { src: url, controls: true, autoplay: true });
-      media.addEventListener('error', () => failMedia("Your browser can't play this file."));
+      media.addEventListener('error', () => explain("Your browser can't play this file."));
       ctx.media = media;
       body.append(media);
     } else if (entry.preview === 'pdf') {
+      const why = await whyNot(url).catch(() => 'You are signed out.'); // the frame would only show the server's raw answer
+      if (!current()) return;
+      if (why) return fail(why);
       body.append(h('iframe', { src: url, title: entry.name }));
     } else {
       body.append(h('div', { class: 'preview-msg' }, h('span', { class: 'muted' }, 'Loading…')));
       let res;
       try {
         res = await fetch(url, { headers: { Range: `bytes=0-${MAX_TEXT - 1}` } });
-      } catch { return fail('Cannot reach the server.'); }
-      if (ctx.entry !== entry) return; // user moved on
-      if (!res.ok) {
-        const why = await whyNot(url).catch(() => '');
-        return ctx.entry === entry ? fail(why || "This file can't be opened.") : undefined;
-      }
+      } catch { return current() ? fail('Cannot reach the server.') : undefined; }
+      if (!current()) return;
+      if (!res.ok) return explain("This file can't be opened.");
       if (!(res.headers.get('content-type') || '').startsWith('text/')) {
         // looked like text from its name, but it is binary: just download it
         if (ctx.single) { ctx.close(); downloadEntries([entry], ctx.dir); return; }
         return fail("This file isn't text, so it can't be shown.");
       }
       const buf = await res.arrayBuffer();
-      if (ctx.entry !== entry) return;
+      if (!current()) return;
       const text = decodeText(buf);
       if (text === null) return fail("This file isn't text, so it can't be shown.");
       if (!buf.byteLength) return body.replaceChildren(h('div', { class: 'preview-msg' }, h('span', { class: 'muted' }, 'This file is empty.')));
@@ -934,10 +968,10 @@
   let closePreview = null;
   window.addEventListener('popstate', () => { if (!history.state?.preview) closePreview?.(); }); // the Back button closes a preview
 
-  function openPreview(start) {
-    const siblings = start.preview === 'maybe' ? [start]
+  function openPreview(start, dir) {
+    const siblings = start.preview === 'maybe' || dir !== S.path ? [start]
       : visibleEntries().filter((x) => x.type === 'file' && x.preview && x.preview !== 'maybe');
-    const ctx = { dir: S.path, entry: start, media: null, single: start.preview === 'maybe', close: () => {} };
+    const ctx = { dir, entry: start, media: null, single: start.preview === 'maybe', close: () => {} };
     let index = Math.max(0, siblings.findIndex((x) => x.name === start.name));
 
     history.pushState({ preview: true }, '');
@@ -953,8 +987,6 @@
 
       function show() {
         const e = siblings[index];
-        ctx.media?.pause();
-        ctx.media = null;
         ctx.entry = e;
         title.textContent = e.name;
         sub.textContent = formatSize(e.size);
@@ -1028,9 +1060,9 @@
   }
 
   // The folder is remembered before asking: the page may show another one by the time the answer comes
-  async function newFolder() {
-    if (S.error) { toast('Open a folder first', 'error'); return; }
-    const dir = S.path;
+  async function newFolder(folder) {
+    const dir = folder ?? await folderToUse();
+    if (!dir) return;
     const name = await promptName({
       title: 'New folder', label: 'Folder name', confirm: 'Create', tidy: (v) => v.trim(),
       validate: (v) => (S.path === dir && S.entries.some((e) => e.name === v) ? 'Something with that name already exists.' : null),
@@ -1041,8 +1073,7 @@
     await refreshIf(dir);
   }
 
-  async function renameEntry(e) {
-    const dir = S.path;
+  async function renameEntry(e, dir = S.path) {
     const name = await promptName({
       title: 'Rename', label: 'New name', value: e.name, confirm: 'Rename',
       validate: (v) => (S.path === dir && S.entries.some((x) => x.name === v) ? 'Something with that name already exists.' : null),
@@ -1053,9 +1084,8 @@
     await refreshIf(dir);
   }
 
-  async function deleteEntries(list) {
+  async function deleteEntries(list, dir = S.path) {
     if (!list.length) return;
-    const dir = S.path;
     const ok = await confirmDialog({
       title: list.length === 1 ? `Delete “${list[0].name}”?` : `Delete ${list.length} items?`,
       text: [
@@ -1075,9 +1105,9 @@
   }
 
   // ---- copy, cut, paste ----
-  function clipEntries(list, op) {
+  function clipEntries(list, op, dir = S.path) {
     if (!list.length) return;
-    S.clip = { op, dir: S.path, entries: list.map((e) => ({ name: e.name, type: e.type })) };
+    S.clip = { op, dir, entries: list.map((e) => ({ name: e.name, type: e.type })) };
     toast(`${op === 'move' ? 'Cut' : 'Copied'} ${plural(list.length, 'item')}. Open a folder and choose Paste.`);
     S.selected.clear();
     renderList();
@@ -1097,17 +1127,16 @@
     renderClip();
   }
 
-  /** Pastes what was copied or cut into `dest` (this folder by default), asking about names already there. */
-  async function paste(dest = S.path) {
+  /** Pastes what was copied or cut into `folder` (the one that is open by default), asking about names already there. */
+  async function paste(folder) {
     const clip = S.clip;
-    if (!clip || !dest) return;
+    const dest = clip && (folder ?? await folderToUse());
+    if (!dest) return;
     if (clip.op === 'move' && clip.dir === dest) { toast('Those items are already in this folder'); return; }
     let items = clip.entries.map((e) => ({ name: e.name, isDir: e.type === 'dir', path: join(clip.dir, e.name) }));
     if (clip.dir !== dest) { // in their own folder a copy is a duplicate: nothing to ask
-      let entries = S.entries;
-      if (dest !== S.path) {
-        try { entries = (await api(`/api/list?${qs({ path: dest })}`)).entries; } catch (err) { toast(err.message, 'error'); return; }
-      }
+      let entries;
+      try { entries = await entriesOf(dest); } catch (err) { toast(err.message, 'error'); return; }
       const clashes = findClashes(items, entries);
       const choice = clashes.length ? await askConflicts(clashes) : new Map();
       if (!choice) return;
@@ -1137,8 +1166,7 @@
     renderClip();
   }
 
-  async function duplicateEntries(list) {
-    const dir = S.path;
+  async function duplicateEntries(list, dir = S.path) {
     try {
       const res = await api('/api/paste', { json: { op: 'copy', dest: dir, items: list.map((e) => ({ path: join(dir, e.name) })) } });
       toast(res.names.length === 1 ? `Made “${res.names[0]}”` : `Duplicated ${plural(res.names.length, 'item')}`);
@@ -1204,6 +1232,7 @@
 
   /** Menu for an item: acts on the whole selection when the item is part of it. */
   function entryMenu(name, pos) {
+    const dir = S.path; // everything in this menu is about this folder, whatever the page shows by then
     if (!S.selected.has(name)) {
       S.selected = new Set([name]);
       S.lastChecked = name;
@@ -1213,29 +1242,30 @@
     const one = list.length === 1 ? list[0] : null;
     const many = list.length > 1 ? ` ${list.length} items` : '';
     showContextMenu([
-      one && { icon: one.type === 'dir' ? 'folder' : 'eye', label: 'Open', run: () => openEntry(one) },
-      { icon: 'download', label: one?.type === 'file' ? 'Download' : `Download${many} as ZIP`, run: () => downloadEntries(list) },
+      one && { icon: one.type === 'dir' ? 'folder' : 'eye', label: 'Open', run: () => openEntry(one, dir) },
+      { icon: 'download', label: one?.type === 'file' ? 'Download' : `Download${many} as ZIP`, run: () => downloadEntries(list, dir) },
       '-',
-      { icon: 'copy', label: `Copy${many}`, hint: `${MOD}C`, run: () => clipEntries(list, 'copy') },
-      { icon: 'scissors', label: `Cut${many}`, hint: `${MOD}X`, run: () => clipEntries(list, 'move') },
-      one?.type === 'dir' && S.clip && { icon: 'clipboard', label: 'Paste into this folder', run: () => { clearSelection(); paste(join(S.path, one.name)); } },
-      { icon: 'files', label: `Duplicate${many}`, run: () => duplicateEntries(list) },
+      { icon: 'copy', label: `Copy${many}`, hint: `${MOD}C`, run: () => clipEntries(list, 'copy', dir) },
+      { icon: 'scissors', label: `Cut${many}`, hint: `${MOD}X`, run: () => clipEntries(list, 'move', dir) },
+      one?.type === 'dir' && S.clip && { icon: 'clipboard', label: 'Paste into this folder', run: () => { clearSelection(); paste(join(dir, one.name)); } },
+      { icon: 'files', label: `Duplicate${many}`, run: () => duplicateEntries(list, dir) },
       '-',
-      one && { icon: 'pencil', label: 'Rename', hint: 'F2', run: () => renameEntry(one) },
-      one && { icon: 'link', label: 'Copy path', run: () => copyText(join(S.path, one.name)) },
+      one && { icon: 'pencil', label: 'Rename', hint: 'F2', run: () => renameEntry(one, dir) },
+      one && { icon: 'link', label: 'Copy path', run: () => copyText(join(dir, one.name)) },
       '-',
-      { icon: 'trash', label: `Delete${many}`, hint: 'Del', danger: true, run: () => deleteEntries(list) },
+      { icon: 'trash', label: `Delete${many}`, hint: 'Del', danger: true, run: () => deleteEntries(list, dir) },
     ], pos);
   }
 
   function folderMenu(pos) {
+    const dir = S.path;
     if (S.selected.size) clearSelection();
     showContextMenu([
-      S.clip && { icon: 'clipboard', label: `Paste ${plural(S.clip.entries.length, 'item')}`, hint: `${MOD}V`, run: () => paste() },
+      S.clip && { icon: 'clipboard', label: `Paste ${plural(S.clip.entries.length, 'item')}`, hint: `${MOD}V`, run: () => paste(dir) },
       '-',
-      { icon: 'folder-plus', label: 'New folder', run: newFolder },
-      { icon: 'upload', label: 'Upload files', run: () => $('file-input').click() },
-      { icon: 'folder', label: 'Upload folder', run: () => $('dir-input').click() },
+      { icon: 'folder-plus', label: 'New folder', run: () => newFolder(dir) },
+      { icon: 'upload', label: 'Upload files', run: () => pickFiles('file-input', dir) },
+      { icon: 'folder', label: 'Upload folder', run: () => pickFiles('dir-input', dir) },
       '-',
       { icon: 'check', label: 'Select all', hint: `${MOD}A`, run: selectAll },
       { icon: 'refresh', label: 'Refresh', run: refresh },
@@ -1262,12 +1292,13 @@
   const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function addUploads(items) {
+  async function addUploads(items, folder) {
     // items: [{ file, rel }] or [{ folder }] for an empty folder; rel and folder use "/"
     if (!items.length) return;
-    if (!S.path || S.error) { toast('Open a folder first, then upload', 'error'); return; }
-    const base = S.path;
-    const { entries } = S;
+    const base = folder ?? await folderToUse();
+    if (!base) return;
+    let entries;
+    try { entries = await entriesOf(base); } catch (err) { toast(`Cannot upload: ${err.message}`, 'error'); return; }
 
     // What goes into this folder at the top (a file, or the folder a folder upload starts with)
     const tops = new Map(); // name -> is a folder
@@ -1522,6 +1553,17 @@
   setInterval(() => { if (jobs.some((j) => j.state === 'uploading')) renderUploads(); }, 400);
 
   // ---- picking and dropping files ----
+  let pickedFor; // the folder that was open when the file window was; not set: decided when the files are there
+  function pickFiles(input, dir = opening || S.error ? undefined : S.path) {
+    pickedFor = dir;
+    $(input).click();
+  }
+  function filesPicked(input, useRelative) {
+    addUploads(filesToItems(input.files, useRelative), pickedFor);
+    pickedFor = undefined;
+    input.value = '';
+  }
+
   function filesToItems(fileList, useRelative) {
     return [...fileList].map((file) => ({ file, rel: useRelative && file.webkitRelativePath ? file.webkitRelativePath : file.name }));
   }
@@ -1550,11 +1592,13 @@
   }
 
   let dragDepth = 0;
+  let dropDir; // the folder named on the page while files are dragged over it
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   window.addEventListener('dragenter', (e) => {
     if (!hasFiles(e)) return;
     dragDepth++;
-    $('drop-target').textContent = `into ${S.path}`;
+    dropDir = S.path;
+    $('drop-target').textContent = `into ${dropDir}`;
     $('dropzone').hidden = false;
   });
   window.addEventListener('dragleave', (e) => {
@@ -1568,8 +1612,10 @@
     e.preventDefault();
     dragDepth = 0;
     $('dropzone').hidden = true;
+    const dir = S.error ? undefined : dropDir;
+    dropDir = undefined;
     try {
-      addUploads(await itemsFromDrop(e.dataTransfer));
+      addUploads(await itemsFromDrop(e.dataTransfer), dir);
     } catch (err) { toast(`Cannot read what was dropped: ${err.message}`, 'error'); }
   });
 
@@ -1578,6 +1624,9 @@
   // ------------------------------------------------------------------
   function openMenu() { $('app').classList.add('menu-open'); }
   function closeMenu() { $('app').classList.remove('menu-open'); }
+  function sheet(open) { $('sheet').hidden = !open; $('sheet-scrim').hidden = !open; }
+  /** Closes the ⋯ or right-click menu, the drawer and the + sheet. */
+  function closeMenus() { closeContextMenu(); closeMenu(); sheet(false); }
 
   function bind() {
     $('btn-menu').onclick = openMenu;
@@ -1595,11 +1644,10 @@
     $('side-theme').onclick = () => $('btn-theme').onclick();
     $('side-refresh').onclick = () => { closeMenu(); refresh(); };
     $('side-logout').onclick = () => $('btn-logout').onclick();
-    const sheet = (open) => { $('sheet').hidden = !open; $('sheet-scrim').hidden = !open; };
     $('fab').onclick = () => sheet(true);
     $('sheet-scrim').onclick = () => sheet(false);
-    $('sheet-files').onclick = () => { sheet(false); $('file-input').click(); };
-    $('sheet-folder').onclick = () => { sheet(false); $('dir-input').click(); };
+    $('sheet-files').onclick = () => { sheet(false); pickFiles('file-input'); };
+    $('sheet-folder').onclick = () => { sheet(false); pickFiles('dir-input'); };
     $('sheet-new').onclick = () => { sheet(false); newFolder(); };
     $('btn-logout').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); };
     $('btn-theme').onclick = () => {
@@ -1610,11 +1658,11 @@
     };
     $('search').oninput = (e) => setFilter(e.target.value);
 
-    $('btn-upload').onclick = () => $('file-input').click();
-    $('btn-upload-folder').onclick = () => $('dir-input').click();
-    $('file-input').onchange = (e) => { addUploads(filesToItems(e.target.files, false)); e.target.value = ''; };
-    $('dir-input').onchange = (e) => { addUploads(filesToItems(e.target.files, true)); e.target.value = ''; };
-    $('btn-newfolder').onclick = newFolder;
+    $('btn-upload').onclick = () => pickFiles('file-input');
+    $('btn-upload-folder').onclick = () => pickFiles('dir-input');
+    $('file-input').onchange = (e) => filesPicked(e.target, false);
+    $('dir-input').onchange = (e) => filesPicked(e.target, true);
+    $('btn-newfolder').onclick = () => newFolder();
 
     $('btn-download').onclick = () => downloadEntries(selectedEntries());
     $('btn-rename').onclick = () => { const [e] = selectedEntries(); if (e) renameEntry(e); };
@@ -1652,7 +1700,11 @@
     window.addEventListener('hashchange', () => {
       const p = pathFromHash();
       if (!p) { if (location.hash.length > 1) badAddress(); return; }
-      if (p === S.path) return;
+      if (p === S.path) {
+        if (opening?.byAddress) { loads++; opening = null; } // Back and Forward again: stay here, do not open the other one after all
+        return;
+      }
+      closeMenus();
       for (const dlg of document.querySelectorAll('dialog[open]:not(.sticky)')) dlg.close(); // it was about the folder we are leaving
       navigate(p, { push: false });
     });
