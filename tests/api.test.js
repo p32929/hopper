@@ -812,3 +812,42 @@ test('an upload the disk refuses half-way gets an answer, not a cut connection',
   const res = await upload(dir, 'big.bin', 'idrefuse1', 0, 6_000_000, Buffer.alloc(6_000_000));
   assert.deepEqual([res.status, (await res.json()).error], [400, 'This is a folder, not a file']);
 });
+
+test('visitors who leave early never leave a file open', local, async (t) => {
+  const dir = tempDir(t);
+  const data = tempDir(t);
+  fs.writeFileSync(path.join(data, 'v.mp4'), Buffer.alloc(8_000_000, 1));
+  fs.writeFileSync(path.join(data, 'big.log'), 'some text that shrinks\n'.repeat(200_000));
+  fs.writeFileSync(path.join(dir, 'gc.cjs'), 'setInterval(() => globalThis.gc(), 200).unref()'); // Node only complains about a lost file when it cleans up
+  const s = await startServer({ node: ['--expose-gc', '-r', path.join(dir, 'gc.cjs')], env: { FM_ROOT: data } });
+  t.after(() => s.stop());
+  const v = `/api/download?${new URLSearchParams({ path: path.join(data, 'v.mp4'), inline: 1 })}`;
+  const etag = (await fetch(s.url + v, { method: 'HEAD' })).headers.get('etag');
+  const ask = (start, headers = '', body = '') => `${start} HTTP/1.1\r\nHost: x\r\n${headers}\r\n${body}`;
+  const zip = JSON.stringify({ paths: [path.join(data, 'big.log')] });
+  const askZip = ask('POST /api/zip', `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(zip)}\r\n`, zip);
+  const send = (i) => ask(`POST /api/upload?${new URLSearchParams({ path: data, name: `u${i}`, id: `idgone${1000 + i}`, offset: 0, total: 5000 })}`, 'Content-Length: 5000\r\n', 'abc');
+  const kinds = [
+    () => ask(`GET ${v}`), () => ask(`GET ${v}`, 'Range: bytes=5-7000000\r\n'), () => ask(`GET ${v}`, 'Range: bytes=99999999-\r\n'),
+    () => ask(`HEAD ${v}`), () => ask(`GET ${v}`, `If-None-Match: ${etag}\r\n`), () => askZip, send,
+    () => ask(`GET ${v}`) + ask(`GET ${v}`), () => ask(`GET ${v}`) + askZip, (i) => ask(`GET ${v}`) + send(i), // the second one waits for the first
+  ];
+  const leave = (text, after) => new Promise((resolve) => {
+    const c = require('node:net').connect(new URL(s.url).port, '127.0.0.1', () => { c.write(text); setTimeout(() => { c.destroy(); resolve(); }, after); });
+    c.on('error', resolve);
+  });
+  for (let i = 0; i < 30; i++) await Promise.all(kinds.map((kind, k) => leave(kind(i * 10 + k), i % 10)));
+  const open = () => {
+    try {
+      const all = linux ? fs.readdirSync(`/proc/${s.proc.pid}/fd`).map((f) => { try { return fs.readlinkSync(`/proc/${s.proc.pid}/fd/${f}`); } catch { return ''; } })
+        : require('node:child_process').execFileSync('lsof', ['-p', String(s.proc.pid), '-Fn'], { encoding: 'utf8' }).split('\n').map((l) => l.slice(1));
+      return all.filter((f) => f.startsWith(data + path.sep));
+    } catch { return []; } // no lsof here: the log below still tells
+  };
+  for (let i = 0; i < 30 && open().length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(open(), []);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.doesNotMatch(s.log, /garbage collection|Warning|Error/);
+  assert.equal(s.code, undefined, 'the server still runs');
+  assert.equal((await fetch(s.url + v)).status, 200);
+});

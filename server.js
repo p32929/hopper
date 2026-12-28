@@ -595,19 +595,23 @@ async function apiDownload(req, res, query) {
   }
 
   const file = await fsp.open(abs, 'r'); // before the headers, so "Permission denied" can still be said
-  if (status === 200 && req.headers['if-none-match'] === etag) {
-    await file.close();
-    res.writeHead(304, headers);
-    return res.end();
+  let source;
+  try {
+    if (res.destroyed) return; // the visitor left while the file was being opened
+    if (status === 200 && req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    headers['Content-Type'] = inline ? mime : 'application/octet-stream';
+    headers['Content-Length'] = end - start + 1;
+    res.writeHead(status, headers);
+    if (st.size === 0 || req.method === 'HEAD') return res.end();
+    source = file.createReadStream({ start, end });
+    await pipeline(source, res).catch(() => {});
+  } finally { // whatever happened: a file left open piles up, and stops newer versions of Node
+    source?.destroy();
+    await file.close().catch(() => {});
   }
-  headers['Content-Type'] = inline ? mime : 'application/octet-stream';
-  headers['Content-Length'] = end - start + 1;
-  res.writeHead(status, headers);
-  if (st.size === 0 || req.method === 'HEAD') {
-    await file.close();
-    return res.end();
-  }
-  await pipeline(file.createReadStream({ start, end }), res).catch(() => {});
 }
 
 const CRC_TABLE = new Uint32Array(256).map((_, n) => {
@@ -1238,7 +1242,22 @@ const PUBLIC_ASSETS = new Set(['/login.js', '/style.css', '/theme.js', '/favicon
 // Server
 // ---------------------------------------------------------------------------
 
+/**
+ * An answer that waits behind another one on the same connection is not told when the visitor leaves.
+ * It would wait for ever, with its file open, so tell it.
+ */
+function tellWhenGone({ socket }, res) {
+  const gone = () => {
+    if (res.socket || res.writableFinished) return; // Node tells this one itself
+    res.destroy();
+    res.emit('close');
+  };
+  socket.once('close', gone);
+  res.once('close', () => socket.off('close', gone));
+}
+
 const server = http.createServer(async (req, res) => {
+  tellWhenGone(req, res);
   try {
     const url = new URL(req.url.startsWith('/') ? `http://localhost${req.url}` : req.url);
     const query = Object.fromEntries(url.searchParams);
@@ -1294,6 +1313,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('connection', (socket) => socket.setMaxListeners(0)); // one listener for every waiting answer, see tellWhenGone()
 server.requestTimeout = 0; // a big upload chunk on a slow link may take longer than the 5 min default
 server.headersTimeout = 60_000;
 
