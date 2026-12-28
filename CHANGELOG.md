@@ -24,7 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The sign-in cookie has the port in its name, so two Hoppers on one address no longer sign each other out. You need to sign in once more after updating.
 - Big folders open much faster, and ticking a file in them is immediate. Big files that do not get smaller are no longer compressed in a ZIP, and the others are compressed on several processor cores at once.
 - On tablets the grid shows only the ⋯ button, so the picture stays visible. Long paths on small screens start with a "…" button.
-- Back closes an open preview.
+- Back closes an open preview. Back, and any other change of folder, also closes the ⋯ and right-click menus, the drawer and the + sheet.
+- Paste, New folder and Upload wait when you have just opened a folder that is slow to appear, and then work in that folder. If it cannot be opened, nothing happens and Hopper says so.
 
 ### Fixed
 
@@ -32,12 +33,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Lost files:** files with the same name that arrived at the same moment could overwrite each other.
 - **Lost files:** Replace by copy or move removed the old file even when the new one did not fit on the disk.
 - **Lost files:** merging a folder with itself through a link deleted it.
+- **Lost files:** a menu that stayed open after Back worked on the folder you had gone to, so its Delete could remove a file with the same name there. A menu now always means the folder it was opened on.
+- **Crash:** a download or ZIP that the visitor broke off could leave its file open. On Node 26 that stopped the server.
 - **Security:** guesses sent at the same time, or a made-up `X-Forwarded-For`, got past the 5-try limit.
 - **Security:** links inside the `--root` folder could be used to write outside it, and ZIPs included files from outside.
 - **Security:** Home, the `--root` folder and the folders above them could be deleted, moved or renamed in some ways.
 - **Security:** without a password, another website could add files.
 - One unreadable file broke the whole ZIP. It is now left out and named. The same for files dated after 2107.
 - Upright photos fit the preview. Empty text files open. UTF-16 text is readable, and binary data in a `.txt` is no longer shown as text.
+- Enter on a file opened the one before it.
+- The tick in the phone grid was white on white.
+- When the sign-in had ended, a file you opened said it could not be shown, even after the password. It now opens by itself, and a PDF asks for the password too.
+- In Firefox the copy and cut keys did nothing after a Shift-click.
 - Unreadable and vanished files say so, instead of "Cannot reach the server" or nothing.
 - New folder on the "Can't open this folder" screen made the folder somewhere else. The path shown there is now the wrong one you asked for, and Back leaves the screen.
 - A slow folder no longer replaces the one you opened after it, and folders open at the top.
