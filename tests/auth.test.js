@@ -14,10 +14,10 @@ let child;
 let root;
 let counter = 0;
 
-async function startServer() {
+async function startServer(env) {
   const proc = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: '0', FM_ROOT: root, FM_PASSWORD: PASSWORD, FM_TRUST_PROXY: '1' },
+    env: { ...process.env, PORT: '0', FM_ROOT: root, FM_PASSWORD: PASSWORD, FM_TRUST_PROXY: '1', ...env },
   });
   const url = await new Promise((resolve, reject) => {
     proc.stdout.on('data', (d) => { const m = /(http:\/\/localhost:\d+)/.exec(String(d)); if (m) resolve(m[1]); });
@@ -72,7 +72,7 @@ test('nothing is shown before signing in', async () => {
   assert.equal((await v.fetch('/api/list?path=/')).status, 401);
   assert.equal((await v.fetch('/app.js')).status, 401, 'the app itself needs a login too');
   assert.equal((await v.fetch('/style.css')).status, 200, 'the login page needs its styles');
-  const forged = await v.fetch('/api/info', { headers: { Cookie: 'fm_session=' + 'a'.repeat(64) } });
+  const forged = await v.fetch('/api/info', { headers: { Cookie: `fm_session_${new URL(base).port}=${'a'.repeat(64)}` } });
   assert.equal(forged.status, 401);
 });
 
@@ -80,7 +80,7 @@ test('the right password unlocks; sign out locks again', async () => {
   const v = visitor();
   const res = await v.login(PASSWORD);
   assert.equal(res.status, 200);
-  const cookie = res.headers.getSetCookie().find((c) => c.startsWith('fm_session='));
+  const cookie = res.headers.getSetCookie().find((c) => /^fm_session_\d+=/.test(c));
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   const info = await (await v.fetch('/api/info')).json();
@@ -167,4 +167,51 @@ test('restarting the server lifts every block', { skip: process.env.AUTH_URL && 
   await new Promise((r) => child.on('exit', r));
   ({ proc: child, url: base } = await startServer());
   assert.equal((await v.login(PASSWORD)).status, 200, 'unblocked after the restart');
+});
+
+test('guesses sent at the same time do not get past the limit', async () => {
+  const v = visitor();
+  const wrong = [...Array(40)].map((_, i) => v.login(`no ${i}`));
+  const right = await v.login(PASSWORD);
+  const codes = (await Promise.all(wrong)).map((r) => r.status);
+  assert.ok(codes.filter((c) => c === 401).length <= 4, codes.join(' '));
+  assert.equal((await v.login(PASSWORD)).status, 403);
+  if (right.status !== 200) assert.equal(right.status, 403);
+});
+
+test('a made-up address in front of the real one does not help', async () => {
+  const v = visitor();
+  const real = v.ip;
+  const codes = [];
+  for (let i = 0; i < 6; i++) {
+    v.ip = `6.6.6.${i}, ${real}`; // the last one is added by our own proxy
+    for (const k in v.jar) delete v.jar[k];
+    codes.push((await v.login('nope')).status);
+  }
+  assert.deepEqual(codes, [401, 401, 401, 401, 403, 403]);
+});
+
+test('FM_TRUST_PROXY=0 and =false mean off', { skip: process.env.AUTH_URL && 'needs a local server' }, async () => {
+  await Promise.all(['0', 'false'].map(async (FM_TRUST_PROXY) => {
+    const { proc, url } = await startServer({ FM_TRUST_PROXY });
+    const codes = [];
+    for (let i = 0; i < 5; i++) {
+      codes.push((await fetch(`${url}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `7.7.7.${i}` }, body: '{"password":"no"}' })).status);
+    }
+    proc.kill();
+    assert.equal(codes[4], 403, FM_TRUST_PROXY);
+  }));
+});
+
+test('two servers on one address keep their own sign-in', { skip: process.env.AUTH_URL && 'needs a local server' }, async () => {
+  const v = visitor();
+  await v.login(PASSWORD);
+  const other = await startServer();
+  const first = base;
+  base = other.url;
+  await v.login(PASSWORD); // same browser, same cookies, other port
+  assert.equal((await v.fetch('/api/info')).status, 200);
+  base = first;
+  assert.equal((await v.fetch('/api/info')).status, 200, 'the first one still knows us');
+  other.proc.kill();
 });
