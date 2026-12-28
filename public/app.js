@@ -83,15 +83,56 @@
       delete init.json;
     }
     let res;
+    const began = Date.now();
     try {
       res = await fetch(url, init);
     } catch {
       throw Object.assign(new Error('Cannot reach the server'), { network: true });
     }
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 || data.blocked) { location.reload(); throw Object.assign(new Error('Signing in again…'), { status: res.status }); }
+    if (data.blocked) { location.reload(); throw Object.assign(new Error(data.error), { status: res.status }); }
+    if (res.status === 401) { await signInAgain(began); return api(url, options); }
     if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
     return data;
+  }
+
+  // The sign-in can end while the page is open (signed out in another tab, server restarted). Ask for the password
+  // on top of the page, so that uploads and whatever was being typed are still there afterwards.
+  let signingIn = null;
+  let signedInAt = 0;
+  function signInAgain(began) {
+    if (began < signedInAt) return Promise.resolve(); // that request was sent before the new sign-in: just try it again
+    signingIn ??= dialog((close) => {
+      const input = h('input', { type: 'password', id: 'again-input', autocomplete: 'current-password', 'aria-label': 'Password' });
+      const error = h('div', { class: 'error-text', role: 'alert' });
+      return h('form', {
+        method: 'dialog', 'data-testid': 'sign-in-again',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!input.value) { error.textContent = 'Please enter the password.'; return; }
+          try {
+            const res = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: input.value }) });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) { signedInAt = Date.now(); close(true); return; }
+            if (data.blocked) { location.reload(); return; }
+            error.textContent = data.error || 'Something went wrong.';
+            input.value = '';
+          } catch { error.textContent = 'Cannot reach the server.'; }
+          input.focus();
+        },
+      },
+      h('h2', {}, 'Please sign in again'),
+      h('p', {}, 'Your sign-in has ended: you signed out in another tab, or the server was restarted. Enter the password to go on where you were.'),
+      input, error,
+      h('div', { class: 'dlg-actions' },
+        h('button', { class: 'btn', type: 'button', onclick: () => close(false) }, 'Leave this page'),
+        h('button', { class: 'btn primary', type: 'submit' }, 'Unlock')));
+    }, 'sticky').then((ok) => {
+      if (ok) return;
+      location.reload();
+      throw Object.assign(new Error('You are signed out'), { signedOut: true });
+    }).finally(() => { signingIn = null; });
+    return signingIn;
   }
 
   const qs = (obj) => new URLSearchParams(obj).toString();
@@ -113,12 +154,15 @@
     showHidden: store.get('hidden', false),
     filter: '',
     error: null,
-    loading: false,
     clip: null, // { op: 'copy' | 'move', dir, entries } waiting to be pasted
   };
 
   const join = (dir, name) => (dir.endsWith(S.sep) ? dir + name : dir + S.sep + name);
   const isHidden = (e) => e.name.startsWith('.');
+
+  // Made once: creating these rules for every comparison makes big folders slow
+  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const byNameExact = new Intl.Collator();
 
   function visibleEntries() {
     const f = S.filter.trim().toLowerCase();
@@ -130,58 +174,83 @@
         let r;
         if (key === 'size') r = (a.size ?? -1) - (b.size ?? -1);
         else if (key === 'modified') r = (a.modified ?? 0) - (b.modified ?? 0);
-        else r = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-        return (r || a.name.localeCompare(b.name)) * dir;
+        else r = byName.compare(a.name, b.name);
+        return (r || byNameExact.compare(a.name, b.name)) * dir;
       });
   }
 
-  const selectedEntries = () => S.entries.filter((e) => S.selected.has(e.name));
+  // Only what is on screen: nothing may happen to a file that the filter is hiding
+  const selectedEntries = () => (S.selected.size ? visibleEntries().filter((e) => S.selected.has(e.name)) : []);
 
   // ------------------------------------------------------------------
   // Navigation
   // ------------------------------------------------------------------
   const hashFor = (p) => `#${encodeURI(p).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
-  const pathFromHash = () => (location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : null);
+  /** The folder in the page address, or null when there is none or it is not a valid address. */
+  const pathFromHash = () => {
+    try { return location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : null; } catch { return null; }
+  };
 
-  async function navigate(target, { push = true } = {}) {
-    S.loading = true;
+  let loads = 0; // the newest request wins: a slow folder must not replace the one opened after it
+  let opening = null;
+  let leaving = null; // closing a preview steps back in the history: wait for that before going somewhere
+
+  async function load(target, { push = false, keep = false } = {}) {
+    const turn = ++loads;
+    let data;
+    let error;
     try {
-      const data = await api(`/api/list?${qs({ path: target })}`);
-      S.path = data.path;
-      S.parent = data.parent;
-      S.sep = data.sep;
-      S.entries = data.entries;
-      S.error = null;
+      data = await api(`/api/list?${qs({ path: target })}`);
+    } catch (err) { error = err; }
+    if (leaving) await leaving;
+    if (turn !== loads) return;
+    if (error && keep && error.network && !S.error) {
+      toast('Cannot reach the server. This list may be out of date.', 'error');
+      return;
+    }
+    S.path = data ? data.path : target;
+    S.parent = data ? data.parent : null;
+    S.sep = data ? data.sep : S.sep;
+    S.entries = data ? data.entries : [];
+    S.error = error ? { message: error.message, network: error.network } : null;
+    if (keep && data) {
+      const names = new Set(S.entries.map((e) => e.name));
+      S.selected = new Set([...S.selected].filter((n) => names.has(n)));
+    } else {
       S.selected.clear();
       S.lastChecked = null;
       S.filter = '';
       $('search').value = '';
-      store.set('path', S.path);
-      if (push && pathFromHash() !== S.path) location.hash = hashFor(S.path);
-      document.title = `${S.path.split(/[\\/]/).filter(Boolean).pop() || S.path} · Hopper`;
-    } catch (err) {
-      S.error = { message: err.message, path: target };
-      if (!S.path) S.path = target;
-    } finally {
-      S.loading = false;
     }
-    render();
+    if (data) store.set('path', S.path);
+    if (push && pathFromHash() !== S.path) location.hash = hashFor(S.path);
+    document.title = `${S.path.split(S.sep).filter(Boolean).pop() || S.path} · Hopper`;
+    render({ keep });
+    if (!keep) $('content').scrollTop = 0;
   }
 
-  const refresh = () => navigate(S.path, { push: false });
+  async function navigate(target, { push = true } = {}) {
+    const mine = opening = load(target, { push });
+    try { await mine; } finally { if (opening === mine) opening = null; }
+  }
+
+  /** Reads this folder again; the filter, the ticked files and the scroll position stay. */
+  const refresh = () => opening || load(S.path, { keep: true });
+  const refreshIf = (dir) => (S.path === dir ? refresh() : undefined);
 
   // ------------------------------------------------------------------
   // Rendering
   // ------------------------------------------------------------------
-  function render() {
+  function render({ keep = false } = {}) {
     renderPlaces();
-    renderCrumbs();
+    if (!(keep && $('crumbs').classList.contains('editing'))) renderCrumbs(); // someone is typing a path there
     renderHead();
     renderList();
     renderActions();
     renderClip();
     renderStatus();
     $('btn-up').disabled = !S.parent;
+    for (const id of ['btn-upload', 'btn-upload-folder', 'btn-newfolder', 'fab']) $(id).disabled = Boolean(S.error);
     $('content').classList.toggle('is-grid', S.view === 'grid');
     setIcon($('btn-view'), S.view === 'grid' ? 'list' : 'grid');
     $('btn-hidden').classList.toggle('on', S.showHidden);
@@ -207,7 +276,8 @@
   function crumbParts() {
     if (!S.path) return [];
     const win = S.sep === '\\';
-    const raw = S.path.split(/[\\/]/).filter(Boolean);
+    const raw = S.path.split(win ? /[\\/]/ : '/').filter(Boolean);
+    if (S.error && !win && !S.path.startsWith('/')) return [{ label: S.path, path: S.path }]; // typed, and not a real path
     const parts = [];
     let acc = '';
     if (win) {
@@ -242,7 +312,26 @@
         onclick: (e) => { e.stopPropagation(); navigate(p.path); },
       }, p.label));
     });
-    box.scrollLeft = box.scrollWidth;
+    // Too long: the first folders go behind a "…" button, so that no name is cut in the middle
+    box.classList.remove('tight');
+    const tooLong = () => box.scrollWidth > box.clientWidth;
+    if (tooLong() && parts.length > 1) {
+      let hidden = 0;
+      const more = h('button', {
+        class: 'crumb-more', 'aria-label': 'Folders above', title: 'Folders above', 'aria-haspopup': 'menu',
+        onclick: (e) => {
+          e.stopPropagation();
+          const r = more.getBoundingClientRect();
+          showContextMenu(parts.slice(0, hidden).reverse().map((p) => ({ icon: 'folder', label: p.label, run: () => navigate(p.path) })), { x: r.left, y: r.bottom + 4 });
+        },
+      }, '…');
+      box.prepend(more);
+      while (hidden < parts.length - 1 && tooLong()) {
+        box.querySelector('.crumb').remove();
+        if (hidden++) box.querySelector('.crumb-sep').remove(); // the first one stays, after the "…"
+      }
+    }
+    box.classList.toggle('tight', tooLong()); // one very long name: it ends in "…"
   }
 
   function editPath() {
@@ -290,8 +379,7 @@
       onchange: (e) => {
         const vis = visibleEntries();
         S.selected = e.target.checked ? new Set(vis.map((x) => x.name)) : new Set();
-        renderList();
-        renderActions();
+        showSelection();
       },
     });
     head.append(all, sortButton('name', 'Name'), sortButton('modified', 'Modified', 'col-modified'), sortButton('size', 'Size', 'right'), h('span'));
@@ -386,20 +474,27 @@
     }
   }, { rootMargin: '200px' }) : null;
 
+  const BATCH = 300; // rows drawn at once; the rest follows in pieces, so a huge folder opens quickly
+  let drawing = 0;
+
   function renderList() {
+    const turn = ++drawing;
     const listing = $('listing');
     const empty = $('empty');
     thumbObserver?.disconnect();
     onScreen.clear();
+    listing.style.minHeight = listing.childElementCount > BATCH ? `${listing.offsetHeight}px` : ''; // keeps the scroll position while it is drawn again
     listing.replaceChildren();
     listing.className = `listing${S.view === 'grid' ? ' grid' : ''}`;
     const rows = visibleEntries();
 
     $('list-head').hidden = Boolean(S.error) || (!rows.length);
     empty.hidden = true;
-
+    if (S.error || !rows.length) listing.style.minHeight = '';
     if (S.error) {
-      showEmpty('alert', "Can't open this folder", S.error.message, S.info.home !== S.path ? { label: 'Go to Home', run: () => navigate(S.info.home) } : null);
+      const again = { label: 'Try again', run: refresh };
+      if (S.error.network) showEmpty('alert', 'Cannot reach the server', 'Check your connection, or whether Hopper is still running.', again);
+      else showEmpty('alert', "Can't open this folder", S.error.message, S.info.home !== S.path ? { label: 'Go to Home', run: () => navigate(S.info.home) } : again);
       return;
     }
     if (!rows.length) {
@@ -411,11 +506,45 @@
       return;
     }
 
-    const frag = document.createDocumentFragment();
-    for (const e of rows) frag.append(renderRow(e));
-    listing.append(frag);
+    const draw = (from) => {
+      if (turn !== drawing) return; // the list was drawn again in the meantime
+      const frag = document.createDocumentFragment();
+      for (const e of rows.slice(from, from + BATCH)) frag.append(renderRow(e));
+      listing.append(frag);
+      if (from + BATCH < rows.length) setTimeout(draw, 0, from + BATCH);
+      else listing.style.minHeight = '';
+    };
+    draw(0);
+    tickSelectAll(rows);
+  }
+
+  function tickSelectAll(rows) {
     const all = $('check-all');
     if (all) all.checked = rows.length > 0 && rows.every((e) => S.selected.has(e.name));
+  }
+
+  /** Shows which rows are ticked without drawing the list again. */
+  function showSelection() {
+    for (const row of $('listing').children) {
+      const on = S.selected.has(row.dataset.name);
+      row.classList.toggle('selected', on);
+      row.querySelector('.check').checked = on;
+    }
+    tickSelectAll(visibleEntries());
+    renderActions();
+  }
+
+  function clearSelection() {
+    S.selected.clear();
+    showSelection();
+  }
+
+  function setFilter(text) {
+    if ($('search').value !== text) $('search').value = text;
+    S.filter = text;
+    renderList();
+    renderActions(); // ticked files that are now hidden do not count
+    renderStatus();
   }
 
   function showEmpty(iconName, title, text, action) {
@@ -425,7 +554,7 @@
       h('span', { class: 'badge kind-other' }, icon(iconName)),
       h('strong', {}, title),
       h('span', {}, text),
-      action ? h('button', { class: 'btn primary', style: 'margin-top:12px', onclick: action.run }, action.label) : null,
+      ...(action ? [h('button', { class: 'btn primary', style: 'margin-top:12px', onclick: action.run }, action.label)] : []),
     );
     empty.dataset.testid = 'empty-state';
   }
@@ -501,8 +630,7 @@
     } else if (on) S.selected.add(name);
     else S.selected.delete(name);
     S.lastChecked = name;
-    renderList();
-    renderActions();
+    showSelection();
   }
 
   function renderActions() {
@@ -548,27 +676,37 @@
       const close = (value) => { result = value; dlg.close(); };
       dlg.append(build(close, dlg));
       dlg.addEventListener('close', () => { dlg.remove(); resolve(result); });
-      dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+      if (cls === 'sticky') dlg.addEventListener('cancel', (e) => e.preventDefault()); // Escape or a click beside it must not lose anything
+      else dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
       document.body.append(dlg);
       dlg.showModal();
     });
   }
 
-  function promptName({ title, label, value = '', confirm, validate }) {
+  /** Asks for a name and does `run(name)`. When that fails the dialog stays, with the reason and the typed name. */
+  function promptName({ title, label, value = '', confirm, tidy = (v) => v, validate, run }) {
     return dialog((close, dlg) => {
       const input = h('input', { type: 'text', id: 'dlg-input', 'aria-label': label, spellcheck: 'false', autocomplete: 'off' });
       input.value = value;
       const error = h('div', { class: 'error-text', role: 'alert' });
+      let busy = false;
       const form = h('form', {
         method: 'dialog',
         onsubmit: async (e) => {
           e.preventDefault();
-          const v = input.value.trim();
-          if (!v) { error.textContent = 'Please enter a name.'; return; }
-          if (/[\\/]/.test(v)) { error.textContent = 'A name cannot contain / or \\.'; return; }
-          const problem = validate ? await validate(v) : null;
+          if (busy) return;
+          const v = tidy(input.value);
+          if (v === value && value) { close(null); return; } // nothing changed
+          const win = S.sep === '\\';
+          if (!v.trim()) { error.textContent = 'Please enter a name.'; return; }
+          if (v.includes('/') || (win && v.includes('\\'))) { error.textContent = `A name cannot contain ${win ? '/ or \\' : '/'}.`; return; }
+          const problem = validate(v);
           if (problem) { error.textContent = problem; return; }
-          close(v);
+          busy = true;
+          try {
+            await run(v);
+            close(v);
+          } catch (err) { error.textContent = err.message; } finally { busy = false; }
         },
       },
       h('h2', {}, title), h('label', { class: 'muted', for: 'dlg-input' }, label), input, error,
@@ -640,6 +778,7 @@
   // ------------------------------------------------------------------
   function openEntry(e) {
     if (e.type === 'dir') return navigate(join(S.path, e.name));
+    if (e.broken) return toast(e.why || 'This item cannot be opened', 'error');
     if (e.preview) return openPreview(e);
     return downloadEntries([e]);
   }
@@ -720,20 +859,42 @@
 
   const fmtSizeShort = (n) => formatSize(n);
 
+  /** Asks the server why a file cannot be had. Empty text: it can. */
+  async function whyNot(url) {
+    const began = Date.now();
+    let res;
+    try { res = await fetch(url, { method: 'HEAD' }); } catch { return 'Cannot reach the server.'; }
+    if (res.status === 401) { await signInAgain(began); return whyNot(url); }
+    if (res.ok) return '';
+    return { 403: 'Permission denied.', 404: 'This file is not there any more.' }[res.status] || `The server refused (${res.status}).`;
+  }
+
+  /** Text in UTF-8, or in UTF-16 when the file says so. null: this is not text. */
+  function decodeText(buf) {
+    const b = new Uint8Array(buf);
+    if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
+    if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
+    return b.subarray(0, 8192).includes(0) ? null : new TextDecoder('utf-8').decode(buf);
+  }
+
   async function renderPreview(entry, body, ctx) {
     body.replaceChildren();
-    const full = join(S.path, entry.name);
+    const full = join(ctx.dir, entry.name);
     const url = downloadUrl(full, true);
     const fail = (msg) => body.replaceChildren(h('div', { class: 'preview-msg', 'data-testid': 'preview-fail' },
-      h('strong', {}, msg), h('a', { class: 'btn primary', href: downloadUrl(full), download: entry.name }, icon('download'), 'Download')));
+      h('strong', {}, msg), h('a', { class: 'btn primary', href: downloadUrl(full), onclick: (e) => { e.preventDefault(); downloadEntries([entry], ctx.dir); } }, icon('download'), 'Download')));
+    const failMedia = async (msg) => {
+      const why = await whyNot(url).catch(() => '');
+      if (ctx.entry === entry) fail(why || msg);
+    };
 
     if (entry.preview === 'image') {
       const img = h('img', { src: url, alt: entry.name });
-      img.addEventListener('error', () => fail("This image can't be shown in the browser."));
+      img.addEventListener('error', () => failMedia("This image can't be shown in the browser."));
       body.append(img);
     } else if (entry.preview === 'video' || entry.preview === 'audio') {
       const media = h(entry.preview, { src: url, controls: true, autoplay: true });
-      media.addEventListener('error', () => fail("Your browser can't play this file."));
+      media.addEventListener('error', () => failMedia("Your browser can't play this file."));
       ctx.media = media;
       body.append(media);
     } else if (entry.preview === 'pdf') {
@@ -745,39 +906,47 @@
         res = await fetch(url, { headers: { Range: `bytes=0-${MAX_TEXT - 1}` } });
       } catch { return fail('Cannot reach the server.'); }
       if (ctx.entry !== entry) return; // user moved on
-      if (!res.ok) return fail("This file can't be opened.");
+      if (!res.ok) {
+        const why = await whyNot(url).catch(() => '');
+        return ctx.entry === entry ? fail(why || "This file can't be opened.") : undefined;
+      }
       if (!(res.headers.get('content-type') || '').startsWith('text/')) {
         // looked like text from its name, but it is binary: just download it
-        if (ctx.single) { ctx.close(); downloadEntries([entry]); return; }
+        if (ctx.single) { ctx.close(); downloadEntries([entry], ctx.dir); return; }
         return fail("This file isn't text, so it can't be shown.");
       }
       const buf = await res.arrayBuffer();
       if (ctx.entry !== entry) return;
-      const text = new TextDecoder('utf-8').decode(buf);
+      const text = decodeText(buf);
+      if (text === null) return fail("This file isn't text, so it can't be shown.");
+      if (!buf.byteLength) return body.replaceChildren(h('div', { class: 'preview-msg' }, h('span', { class: 'muted' }, 'This file is empty.')));
       const total = Number((res.headers.get('content-range') || '').split('/')[1]) || buf.byteLength;
-      const { node, cut } = codeView(text, entry.ext || entry.name.toLowerCase());
+      const { node, cut } = codeView(text.replace(/\r?\n$/, ''), entry.ext || entry.name.toLowerCase());
       body.replaceChildren(node);
       if (total > buf.byteLength || cut) {
         body.append(h('div', { class: 'preview-note' }, cut ? `Showing the first ${MAX_LINES.toLocaleString()} lines.` : `Showing the first ${fmtSizeShort(buf.byteLength)} of ${fmtSizeShort(total)}.`, ' ',
           h('a', { href: downloadUrl(full), download: entry.name }, 'Download the whole file')));
         body.classList.add('has-note');
       }
-      if (!text.length) node.append(h('span', { class: 'line muted' }, '(empty file)'));
     }
   }
+
+  let closePreview = null;
+  window.addEventListener('popstate', () => { if (!history.state?.preview) closePreview?.(); }); // the Back button closes a preview
 
   function openPreview(start) {
     const siblings = start.preview === 'maybe' ? [start]
       : visibleEntries().filter((x) => x.type === 'file' && x.preview && x.preview !== 'maybe');
-    const ctx = { entry: start, media: null, single: start.preview === 'maybe', close: () => {} };
+    const ctx = { dir: S.path, entry: start, media: null, single: start.preview === 'maybe', close: () => {} };
     let index = Math.max(0, siblings.findIndex((x) => x.name === start.name));
 
+    history.pushState({ preview: true }, '');
     dialog((close, dlg) => {
-      ctx.close = () => close(null);
+      ctx.close = closePreview = () => close(null);
       const title = h('strong', {}, '');
       const sub = h('span', { class: 'muted preview-sub' }, '');
       const count = h('span', { class: 'muted preview-count' }, '');
-      const dl = h('a', { class: 'btn', title: 'Download' }, icon('download'), h('span', {}, 'Download'));
+      const dl = h('a', { class: 'btn', title: 'Download', onclick: (e) => { e.preventDefault(); downloadEntries([ctx.entry], ctx.dir); } }, icon('download'), h('span', {}, 'Download'));
       const prev = h('button', { class: 'icon-btn', 'aria-label': 'Previous file', title: 'Previous (←)', onclick: () => go(-1) }, icon('chevron-left'));
       const next = h('button', { class: 'icon-btn', 'aria-label': 'Next file', title: 'Next (→)', onclick: () => go(1) }, icon('chevron-right'));
       const body = h('div', { class: 'preview-body' });
@@ -790,7 +959,7 @@
         title.textContent = e.name;
         sub.textContent = formatSize(e.size);
         count.textContent = siblings.length > 1 ? `${index + 1} / ${siblings.length}` : '';
-        dl.href = downloadUrl(join(S.path, e.name));
+        dl.href = downloadUrl(join(ctx.dir, e.name));
         dl.setAttribute('download', e.name);
         prev.hidden = next.hidden = siblings.length < 2;
         body.classList.remove('has-note');
@@ -807,6 +976,8 @@
         if (ev.key === 'ArrowRight') { ev.preventDefault(); go(1); }
       });
       dlg.addEventListener('close', () => ctx.media?.pause());
+      // A click inside a PDF gives the keys to the browser's PDF viewer. Take them back once the mouse leaves the page.
+      dlg.addEventListener('pointermove', () => { if (document.activeElement?.tagName === 'IFRAME') body.focus({ preventScroll: true }); });
       body.tabIndex = -1;
       show();
       setTimeout(() => body.focus(), 0); // keeps the arrow keys working without a focus ring on the buttons
@@ -814,79 +985,93 @@
         h('div', { class: 'preview-head' }, prev, next, h('div', { class: 'preview-title' }, title, sub), count, dl,
           h('button', { class: 'icon-btn', 'aria-label': 'Close preview', onclick: () => close(null) }, icon('x'))),
         body);
-    }, 'preview');
+    }, 'preview').then(() => {
+      closePreview = null;
+      if (!history.state?.preview) return; // closed with Back
+      leaving = Promise.race([new Promise((done) => { window.addEventListener('popstate', done, { once: true }); }), sleep(1000)]).then(() => { leaving = null; });
+      history.back();
+    });
   }
 
-  function downloadEntries(list) {
-    if (list.length === 1 && list[0].type === 'file') {
-      const a = h('a', { href: downloadUrl(join(S.path, list[0].name)), download: list[0].name });
-      document.body.append(a);
-      a.click();
-      a.remove();
-      return;
-    }
-    zipDownload(list);
+  function follow(url, name) {
+    const a = h('a', { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
   }
+
+  async function downloadEntries(list, dir = S.path) {
+    if (list.length !== 1 || list[0].type !== 'file') return zipDownload(list, dir);
+    const [{ name }] = list;
+    const url = downloadUrl(join(dir, name));
+    const problem = await whyNot(url); // the browser itself would say nothing useful
+    if (problem) toast(`Cannot download “${name}”: ${problem}`, 'error');
+    else follow(url, name);
+  }
+
+  /** "a.txt, b.txt and 3 more" */
+  const someOf = (names, total = names.length) => names.slice(0, 3).join(', ') + (total > 3 ? ` and ${total - 3} more` : '');
 
   // Folders and several files come as one ZIP. We first ask the server to check them (so a problem is shown here
   // as a message, never as a broken download), then follow its one-time link.
-  async function zipDownload(list) {
-    const paths = list.map((e) => join(S.path, e.name));
+  async function zipDownload(list, dir) {
+    const paths = list.map((e) => join(dir, e.name));
     toast(list.length === 1 ? `Preparing “${list[0].name}”…` : `Preparing ZIP of ${plural(list.length, 'item')}…`);
     try {
       const plan = await api('/api/zip-plan', { json: { paths } });
-      const a = h('a', { href: `/api/zip?${qs({ token: plan.token })}` });
-      document.body.append(a);
-      a.click();
-      a.remove();
+      follow(`/api/zip?${qs({ token: plan.token })}`, '');
       toast(`Downloading ZIP: ${plural(plan.files, 'file')}, ${formatSize(plan.bytes)}`);
+      if (plan.skipped) toast(`Not in the ZIP, because the server cannot read ${plan.skipped === 1 ? 'it' : 'them'}: ${someOf(plan.skippedNames, plan.skipped)}`, 'error');
     } catch (err) {
       toast(`Cannot make the ZIP: ${err.message}`, 'error');
     }
   }
 
+  // The folder is remembered before asking: the page may show another one by the time the answer comes
   async function newFolder() {
+    if (S.error) { toast('Open a folder first', 'error'); return; }
+    const dir = S.path;
     const name = await promptName({
-      title: 'New folder', label: 'Folder name', confirm: 'Create',
-      validate: (v) => (S.entries.some((e) => e.name === v) ? 'Something with that name already exists.' : null),
+      title: 'New folder', label: 'Folder name', confirm: 'Create', tidy: (v) => v.trim(),
+      validate: (v) => (S.path === dir && S.entries.some((e) => e.name === v) ? 'Something with that name already exists.' : null),
+      run: (v) => api('/api/mkdir', { json: { path: dir, name: v } }),
     });
     if (!name) return;
-    try {
-      await api('/api/mkdir', { json: { path: S.path, name } });
-      toast(`Created folder “${name}”`);
-      await refresh();
-    } catch (err) { toast(err.message, 'error'); }
+    toast(`Created folder “${name}”`);
+    await refreshIf(dir);
   }
 
   async function renameEntry(e) {
+    const dir = S.path;
     const name = await promptName({
       title: 'Rename', label: 'New name', value: e.name, confirm: 'Rename',
-      validate: (v) => (v !== e.name && S.entries.some((x) => x.name === v) ? 'Something with that name already exists.' : null),
+      validate: (v) => (S.path === dir && S.entries.some((x) => x.name === v) ? 'Something with that name already exists.' : null),
+      run: (v) => api('/api/rename', { json: { path: join(dir, e.name), newName: v } }),
     });
-    if (!name || name === e.name) return;
-    try {
-      await api('/api/rename', { json: { path: join(S.path, e.name), newName: name } });
-      toast(`Renamed to “${name}”`);
-      await refresh();
-    } catch (err) { toast(err.message, 'error'); }
+    if (!name) return;
+    toast(`Renamed to “${name}”`);
+    await refreshIf(dir);
   }
 
   async function deleteEntries(list) {
+    if (!list.length) return;
+    const dir = S.path;
     const ok = await confirmDialog({
       title: list.length === 1 ? `Delete “${list[0].name}”?` : `Delete ${list.length} items?`,
-      text: list.some((e) => e.type === 'dir') ? 'Folders are deleted with everything inside them. This cannot be undone.' : 'This cannot be undone.',
+      text: [
+        list.some((e) => e.type === 'dir' && !e.link) && 'Folders are deleted with everything inside them.',
+        list.some((e) => e.link) && (list.length === 1 ? 'This is a link: only the link is deleted, what it points to stays.' : 'Of links, only the link is deleted; what they point to stays.'),
+        'This cannot be undone.',
+      ].filter(Boolean).join(' '),
       items: list.length > 1 ? list.map((e) => e.name) : [],
       confirm: 'Delete', danger: true,
     });
     if (!ok) return;
     try {
-      await api('/api/delete', { json: { paths: list.map((e) => join(S.path, e.name)) } });
+      await api('/api/delete', { json: { paths: list.map((e) => join(dir, e.name)) } });
       toast(list.length === 1 ? `Deleted “${list[0].name}”` : `Deleted ${list.length} items`);
-      await refresh();
-    } catch (err) {
-      toast(err.message, 'error');
-      await refresh();
-    }
+    } catch (err) { toast(err.message, 'error'); }
+    await refreshIf(dir);
   }
 
   // ---- copy, cut, paste ----
@@ -898,6 +1083,12 @@
     renderList();
     renderActions();
     renderClip();
+  }
+
+  function tellFailed(failed, verb) {
+    if (!failed.length) return;
+    const names = failed.map((f) => f.path.split(S.sep).pop());
+    toast(`Could not ${verb} “${someOf(names)}”: ${failed[0].error}`, 'error');
   }
 
   function clearClip() {
@@ -925,20 +1116,35 @@
     if (!items.length) return;
     const n = plural(items.length, 'item');
     toast(`${clip.op === 'move' ? 'Moving' : 'Copying'} ${n}…`);
+    let failed;
     try {
-      await api('/api/paste', { json: { op: clip.op, dest, items: items.map((i) => ({ path: i.path, mode: i.mode === 'replace' ? 'replace' : undefined })) } });
-      if (clip.op === 'move') S.clip = null;
-      toast(`${clip.op === 'move' ? 'Moved' : 'Copied'} ${n}`);
-    } catch (err) { toast(err.message, 'error'); }
+      const res = await api('/api/paste', { json: { op: clip.op, dest, items: items.map((i) => ({ path: i.path, mode: i.mode === 'replace' ? 'replace' : undefined })) } });
+      failed = res.failed;
+      toast(`${clip.op === 'move' ? 'Moved' : 'Copied'} ${plural(res.names.length, 'item')}`);
+    } catch (err) {
+      failed = err.data?.failed;
+      if (!failed) toast(err.message, 'error');
+    }
+    if (failed) {
+      tellFailed(failed, clip.op);
+      if (clip.op === 'move' && S.clip === clip) { // what was moved, or is gone, cannot be pasted again
+        const left = new Set(failed.filter((f) => f.status !== 404).map((f) => f.path));
+        const entries = clip.entries.filter((e) => left.has(join(clip.dir, e.name)));
+        S.clip = entries.length ? { ...clip, entries } : null;
+      }
+    }
     await refresh();
+    renderClip();
   }
 
   async function duplicateEntries(list) {
+    const dir = S.path;
     try {
-      const res = await api('/api/paste', { json: { op: 'copy', dest: S.path, items: list.map((e) => ({ path: join(S.path, e.name) })) } });
+      const res = await api('/api/paste', { json: { op: 'copy', dest: dir, items: list.map((e) => ({ path: join(dir, e.name) })) } });
       toast(res.names.length === 1 ? `Made “${res.names[0]}”` : `Duplicated ${plural(res.names.length, 'item')}`);
+      tellFailed(res.failed, 'copy');
     } catch (err) { toast(err.message, 'error'); }
-    await refresh();
+    await refreshIf(dir);
   }
 
   async function copyText(text) {
@@ -956,7 +1162,8 @@
   }
 
   // ---- context menu (right-click, or the ⋯ buttons) ----
-  const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+  const MAC = /Mac|iPhone|iPad/.test(navigator.platform); // their delete key is called Backspace
+  const MOD = MAC ? '⌘' : 'Ctrl+';
   let menuEl = null;
 
   function closeContextMenu() {
@@ -1000,8 +1207,7 @@
     if (!S.selected.has(name)) {
       S.selected = new Set([name]);
       S.lastChecked = name;
-      renderList();
-      renderActions();
+      showSelection();
     }
     const list = selectedEntries();
     const one = list.length === 1 ? list[0] : null;
@@ -1012,7 +1218,7 @@
       '-',
       { icon: 'copy', label: `Copy${many}`, hint: `${MOD}C`, run: () => clipEntries(list, 'copy') },
       { icon: 'scissors', label: `Cut${many}`, hint: `${MOD}X`, run: () => clipEntries(list, 'move') },
-      one?.type === 'dir' && S.clip && { icon: 'clipboard', label: 'Paste into this folder', run: () => paste(join(S.path, one.name)) },
+      one?.type === 'dir' && S.clip && { icon: 'clipboard', label: 'Paste into this folder', run: () => { clearSelection(); paste(join(S.path, one.name)); } },
       { icon: 'files', label: `Duplicate${many}`, run: () => duplicateEntries(list) },
       '-',
       one && { icon: 'pencil', label: 'Rename', hint: 'F2', run: () => renameEntry(one) },
@@ -1023,7 +1229,7 @@
   }
 
   function folderMenu(pos) {
-    if (S.selected.size) { S.selected.clear(); renderList(); renderActions(); }
+    if (S.selected.size) clearSelection();
     showContextMenu([
       S.clip && { icon: 'clipboard', label: `Paste ${plural(S.clip.entries.length, 'item')}`, hint: `${MOD}V`, run: () => paste() },
       '-',
@@ -1038,15 +1244,15 @@
 
   function selectAll() {
     S.selected = new Set(visibleEntries().map((x) => x.name));
-    renderList();
-    renderActions();
+    showSelection();
   }
 
   // ------------------------------------------------------------------
-  // Uploads (chunked, resumable, 2 at a time)
+  // Uploads (chunked, resumable, 3 at a time)
   // ------------------------------------------------------------------
   const CHUNK = store.get('chunk', 8 * 1024 * 1024); // 'fm.chunk' can be lowered for testing
   const PARALLEL = 3;
+  const GIVE_UP = 5 * 60 * 1000; // how long an upload waits for the connection to come back
   const jobs = [];
   let running = 0;
   let speed = 0;
@@ -1061,6 +1267,7 @@
     if (!items.length) return;
     if (!S.path || S.error) { toast('Open a folder first, then upload', 'error'); return; }
     const base = S.path;
+    const { entries } = S;
 
     // What goes into this folder at the top (a file, or the folder a folder upload starts with)
     const tops = new Map(); // name -> is a folder
@@ -1068,11 +1275,11 @@
       const [top, ...rest] = (i.folder ?? i.rel).split('/');
       tops.set(top, tops.get(top) || rest.length > 0 || i.folder !== undefined);
     }
-    const clashes = findClashes([...tops].map(([name, isDir]) => ({ name, isDir })), S.entries);
+    const clashes = findClashes([...tops].map(([name, isDir]) => ({ name, isDir })), entries);
     const choice = clashes.length ? await askConflicts(clashes) : new Map();
     if (!choice) return;
     // "Keep both" for a folder: upload it as "name (1)" (the server only renames single files)
-    const taken = new Set(S.entries.map((e) => e.name));
+    const taken = new Set(entries.map((e) => e.name));
     const renamed = new Map();
     for (const [name, action] of choice) {
       if (action !== 'keep' || !tops.get(name)) continue;
@@ -1096,10 +1303,16 @@
     }
     const folders = plan.filter((i) => i.folder);
     items = plan.filter((i) => !i.folder);
-    for (const f of folders) api('/api/mkdir', { json: { path: base, name: f.folder, parents: true } }).then(() => { if (base === S.path) refresh(); }).catch(() => {});
+    if (folders.length) {
+      Promise.allSettled(folders.map((f) => api('/api/mkdir', { json: { path: base, name: f.folder, parents: true } }))).then((all) => {
+        const lost = folders.filter((_, i) => all[i].status === 'rejected');
+        if (lost.length) toast(`Could not make the folder “${someOf(lost.map((f) => f.folder))}”: ${all.find((x) => x.reason).reason.message}`, 'error');
+        refreshIf(base);
+      });
+    }
     if (!items.length) return;
     for (const { file, rel, mode } of items) {
-      jobs.push({ id: uid(), file, rel, mode, dir: base, state: 'queued', loaded: 0, total: file.size, error: '', xhr: null, cancelled: false, finalName: rel });
+      jobs.push({ id: uid(), file, rel, mode, dir: base, state: 'queued', loaded: 0, total: file.size, error: '', note: '', xhr: null, cancelled: false, finalName: rel });
     }
     $('uploads').hidden = false;
     $('uploads').classList.remove('collapsed');
@@ -1140,49 +1353,89 @@
     });
   }
 
+  const jobUrl = (what, job) => `/api/upload-${what}?${qs({ path: job.dir, name: job.rel, id: job.id })}`;
+
   async function runJob(job) {
     let offset = 0;
+    let ask = job.resume; // ask the server how much it has before sending more
     let retries = 0;
+    let lostAt = 0;
     try {
-      do {
-        const blob = job.file.slice(offset, offset + CHUNK);
+      for (;;) {
         try {
-          const res = await sendChunk(job, offset, blob);
-          offset += blob.size;
-          job.loaded = offset;
-          retries = 0;
-          if (res.name) job.finalName = res.name;
+          let res = null;
+          if (ask) {
+            const st = await api(jobUrl('status', job));
+            if (st.done) res = st;
+            else offset = st.size;
+            ask = false;
+          }
+          if (job.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
+          if (!res) {
+            const blob = job.file.slice(offset, offset + CHUNK);
+            res = await sendChunk(job, offset, blob);
+            offset += blob.size;
+            job.loaded = offset;
+          }
+          retries = lostAt = 0;
+          job.note = '';
+          if (!res.done) continue;
+          job.finalName = job.rel.replace(/[^/]*$/, () => res.name); // "Keep both" may have changed the name
+          break; // only the server can say that the file is there
         } catch (err) {
-          if (err.cancelled || job.cancelled || err.status === 410) throw err;
-          const transient = err.network || err.status === 409 || err.status >= 500;
-          if (!transient || err.status === 507 || ++retries > 5) throw err;
-          await sleep(500 * retries);
-          const st = await api(`/api/upload-status?${qs({ path: job.dir, name: job.rel, id: job.id })}`).catch(() => null);
-          if (st) offset = st.size;
+          if (err.cancelled || job.cancelled || err.status === 410 || err.signedOut) throw err;
+          ask = true;
+          if (err.status === 401) continue; // api() asks for the password again
+          retries++;
+          if (err.network) {
+            lostAt ||= Date.now();
+            if (Date.now() - lostAt > GIVE_UP) throw err;
+            job.note = 'No connection. Trying again…';
+          } else {
+            const outOfStep = err.status === 409 && err.data?.size !== undefined;
+            if (!(outOfStep || err.status >= 500) || err.status === 507 || retries > 5) throw err;
+          }
+          await sleep(Math.min(500 * retries, 5000));
         }
-      } while (offset < job.file.size);
+      }
       job.state = 'done';
       job.loaded = job.total;
-      if (job.dir === S.path) {
-        clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(refresh, 250);
-      }
+      refreshSoon(job.dir);
     } catch (err) {
       if (err.cancelled || job.cancelled || err.status === 410) {
-        job.state = 'cancelled';
+        if (job.state !== 'done') job.state = 'cancelled';
       } else {
         job.state = 'error';
         job.error = err.message;
-        api(`/api/upload-cancel?${qs({ path: job.dir, name: job.rel, id: job.id })}`, { method: 'POST' }).catch(() => {});
+        job.resume = Boolean(err.network || err.signedOut); // Retry goes on where it stopped
+        if (!job.resume) dropPart(job);
       }
     }
   }
 
+  function refreshSoon(dir) {
+    if (dir !== S.path) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refreshIf, 250, dir);
+  }
+
+  /** Removes what the server has of an upload that will not go on. */
+  const dropPart = (job) => api(jobUrl('cancel', job), { method: 'POST' }).catch(() => ({}));
+
   function cancelJob(job) {
+    const sent = job.state === 'uploading' || job.resume;
     job.cancelled = true;
-    if (job.state === 'queued') { job.state = 'cancelled'; renderUploads(); return; } // nothing was sent yet
-    if (job.state === 'uploading') job.xhr?.abort();
-    api(`/api/upload-cancel?${qs({ path: job.dir, name: job.rel, id: job.id })}`, { method: 'POST' }).catch(() => {});
+    job.state = 'cancelled';
+    job.xhr?.abort();
+    if (sent) {
+      dropPart(job).then((res) => {
+        if (!res.done) return;
+        job.state = 'done'; // too late: it had just arrived
+        job.finalName = job.rel.replace(/[^/]*$/, () => res.name);
+        refreshSoon(job.dir);
+        renderUploads();
+      });
+    }
     renderUploads();
   }
 
@@ -1192,6 +1445,7 @@
     const active = jobs.filter((j) => j.state === 'queued' || j.state === 'uploading');
     const done = jobs.filter((j) => j.state === 'done').length;
     const failed = jobs.filter((j) => j.state === 'error').length;
+    const cancelled = jobs.filter((j) => j.state === 'cancelled').length;
     const counted = jobs.filter((j) => j.state !== 'cancelled');
     const total = counted.reduce((n, j) => n + j.total, 0);
     const loaded = counted.reduce((n, j) => n + Math.min(j.loaded, j.total), 0);
@@ -1206,11 +1460,12 @@
     panel.classList.toggle('is-done', !active.length);
     $('uploads-title').textContent = active.length
       ? `Uploading ${plural(active.length, 'file')}`
-      : failed ? `${done} uploaded, ${failed} failed` : `Uploaded ${plural(done, 'file')}`;
+      : failed ? `${done} uploaded, ${failed} failed`
+        : !done ? 'Upload cancelled' : `Uploaded ${plural(done, 'file')}${cancelled ? `, ${cancelled} cancelled` : ''}`;
     $('uploads-sub').textContent = active.length
       ? `${formatSize(loaded)} of ${formatSize(total)}${speed > 0 ? ` · ${formatSize(speed)}/s · ${formatDuration((total - loaded) / speed)} left` : ''}`
       : '';
-    $('uploads-bar-fill').style.width = `${total ? Math.round((loaded / total) * 100) : 100}%`;
+    $('uploads-bar-fill').style.width = `${total ? Math.round((loaded / total) * 100) : done ? 100 : 0}%`;
     $('uploads-close').setAttribute('aria-label', active.length ? 'Cancel all uploads' : 'Clear finished uploads');
 
     // A folder can hold thousands of files: show what is happening now, not every row
@@ -1241,7 +1496,7 @@
     const pct = j.total ? Math.min(100, Math.round((j.loaded / j.total) * 100)) : 100;
     const meta = {
       queued: 'Waiting…',
-      uploading: `${pct}% · ${formatSize(j.loaded)} of ${formatSize(j.total)}`,
+      uploading: j.note || `${pct}% · ${formatSize(j.loaded)} of ${formatSize(j.total)}`,
       done: `Uploaded · ${formatSize(j.total)}`,
       error: j.error || 'Failed',
       cancelled: 'Cancelled',
@@ -1250,7 +1505,7 @@
     bar.firstChild.style.width = `${pct}%`;
     const busy = j.state === 'queued' || j.state === 'uploading';
     return h('li', { class: `up-item ${j.state}`, data: { testid: 'upload-item', state: j.state, name: j.rel } },
-      h('span', { class: 'up-name', title: j.rel }, j.rel),
+      h('span', { class: 'up-name', title: j.state === 'done' ? j.finalName : j.rel }, j.state === 'done' ? j.finalName : j.rel),
       busy ? h('button', { class: 'icon-btn', 'aria-label': `Cancel ${j.rel}`, onclick: () => cancelJob(j) }, icon('x'))
         : j.state === 'done' ? h('span', { class: 'icon-btn', style: 'color:var(--ok)' }, icon('check')) : h('span'),
       h('span', { class: 'up-meta' }, meta), bar);
@@ -1259,7 +1514,7 @@
   function retryFailed() {
     for (const j of jobs) {
       if (j.state !== 'error') continue;
-      Object.assign(j, { id: uid(), state: 'queued', loaded: 0, error: '', cancelled: false });
+      Object.assign(j, { id: j.resume ? j.id : uid(), state: 'queued', error: '', note: '', cancelled: false, ...(!j.resume && { loaded: 0 }) });
     }
     pump();
     renderUploads();
@@ -1313,7 +1568,9 @@
     e.preventDefault();
     dragDepth = 0;
     $('dropzone').hidden = true;
-    addUploads(await itemsFromDrop(e.dataTransfer));
+    try {
+      addUploads(await itemsFromDrop(e.dataTransfer));
+    } catch (err) { toast(`Cannot read what was dropped: ${err.message}`, 'error'); }
   });
 
   // ------------------------------------------------------------------
@@ -1332,7 +1589,7 @@
     $('btn-view').onclick = () => { S.view = S.view === 'grid' ? 'list' : 'grid'; store.set('view', S.view); render(); };
     $('btn-search').onclick = () => {
       const open = document.body.classList.toggle('search-open');
-      if (open) $('search').focus(); else { $('search').value = ''; S.filter = ''; renderList(); renderStatus(); }
+      if (open) $('search').focus(); else setFilter('');
     };
     $('side-hidden').onclick = $('btn-hidden').onclick;
     $('side-theme').onclick = () => $('btn-theme').onclick();
@@ -1351,7 +1608,7 @@
       localStorage.setItem('fm.theme', next);
       render();
     };
-    $('search').oninput = (e) => { S.filter = e.target.value; renderList(); renderStatus(); };
+    $('search').oninput = (e) => setFilter(e.target.value);
 
     $('btn-upload').onclick = () => $('file-input').click();
     $('btn-upload-folder').onclick = () => $('dir-input').click();
@@ -1362,7 +1619,7 @@
     $('btn-download').onclick = () => downloadEntries(selectedEntries());
     $('btn-rename').onclick = () => { const [e] = selectedEntries(); if (e) renameEntry(e); };
     $('btn-delete').onclick = () => deleteEntries(selectedEntries());
-    $('btn-clear').onclick = () => { S.selected.clear(); renderList(); renderActions(); };
+    $('btn-clear').onclick = clearSelection;
     $('btn-more').onclick = (e) => { const [first] = selectedEntries(); if (first) entryMenu(first.name, { anchor: e.currentTarget.getBoundingClientRect() }); };
     $('btn-paste').onclick = () => paste();
     $('btn-clip-clear').onclick = clearClip;
@@ -1379,7 +1636,7 @@
     });
     document.addEventListener('pointerdown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeContextMenu(); }, true);
     $('content').addEventListener('scroll', closeContextMenu);
-    window.addEventListener('resize', closeContextMenu);
+    window.addEventListener('resize', () => { closeContextMenu(); if (S.path && !$('crumbs').classList.contains('editing')) renderCrumbs(); });
     window.addEventListener('blur', closeContextMenu);
 
     $('uploads-toggle').onclick = () => $('uploads').classList.toggle('collapsed');
@@ -1387,32 +1644,38 @@
       if (jobs.some((j) => j.state === 'queued' || j.state === 'uploading')) {
         jobs.filter((j) => j.state === 'queued' || j.state === 'uploading').forEach(cancelJob);
       }
-      jobs.splice(0, jobs.length, ...jobs.filter((j) => j.state === 'queued' || j.state === 'uploading'));
+      jobs.filter((j) => j.state === 'error' && j.resume).forEach(dropPart);
+      jobs.length = 0;
       renderUploads();
     };
 
     window.addEventListener('hashchange', () => {
       const p = pathFromHash();
-      if (p && p !== S.path) navigate(p, { push: false });
+      if (!p) { if (location.hash.length > 1) badAddress(); return; }
+      if (p === S.path) return;
+      for (const dlg of document.querySelectorAll('dialog[open]:not(.sticky)')) dlg.close(); // it was about the folder we are leaving
+      navigate(p, { push: false });
     });
 
     document.addEventListener('keydown', (e) => {
-      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+      const typing = document.activeElement?.matches('input:not([type=checkbox]), textarea, select');
       if (document.querySelector('dialog[open]')) return;
       if (menuEl) { if (e.key === 'Escape' || e.key === 'Tab') closeContextMenu(); return; }
+      if (e.key === 'Escape' && !$('sheet').hidden) { sheet(false); return; }
+      if (e.key === 'Escape' && $('app').classList.contains('menu-open')) { closeMenu(); return; }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); editPath(); return; }
       if (e.key === 'ArrowUp' && e.altKey && S.parent) { e.preventDefault(); navigate(S.parent); return; }
-      if (typing) { if (e.key === 'Escape' && document.activeElement === $('search')) { $('search').value = ''; S.filter = ''; $('search').blur(); renderList(); renderStatus(); } return; }
+      if (typing) { if (e.key === 'Escape' && document.activeElement === $('search')) { $('search').blur(); setFilter(''); } return; }
       if (e.key === '/') { e.preventDefault(); $('search').focus(); }
       else if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); }
-      else if (mod && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x') && S.selected.size && !getSelection().toString()) {
+      else if (mod && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x') && selectedEntries().length && !getSelection().toString()) {
         e.preventDefault();
         clipEntries(selectedEntries(), e.key.toLowerCase() === 'x' ? 'move' : 'copy');
       } else if (mod && e.key.toLowerCase() === 'v' && S.clip) { e.preventDefault(); paste(); }
-      else if (e.key === 'Escape') { S.selected.clear(); renderList(); renderActions(); }
-      else if (e.key === 'Delete' && S.selected.size) deleteEntries(selectedEntries());
-      else if (e.key === 'F2' && S.selected.size === 1) renameEntry(selectedEntries()[0]);
+      else if (e.key === 'Escape') clearSelection();
+      else if ((e.key === 'Delete' || (MAC && e.key === 'Backspace')) && selectedEntries().length) { e.preventDefault(); deleteEntries(selectedEntries()); }
+      else if (e.key === 'F2' && selectedEntries().length === 1) renameEntry(selectedEntries()[0]);
     });
 
     window.addEventListener('beforeunload', (e) => {
@@ -1420,8 +1683,14 @@
     });
   }
 
+  function badAddress() {
+    toast('The address of this page is not valid. Showing Home instead.', 'error');
+    return navigate(S.info.home);
+  }
+
   async function init() {
     bind();
+    if (history.state?.preview) history.replaceState(null, ''); // reloaded with a preview open
     try {
       S.info = await api('/api/info');
     } catch (err) {
@@ -1433,9 +1702,13 @@
     $('side-logout').hidden = !S.info.auth;
     if (S.info.auth) $('security-note').textContent = 'Protected by a password.';
     $('version').textContent = `v${S.info.version}`;
+    if (location.hash.length > 1 && pathFromHash() === null) { await badAddress(); return; }
     const start = pathFromHash() || store.get('path', null) || S.info.home;
-    await navigate(start, { push: pathFromHash() === null });
-    if (S.error && start !== S.info.home) await navigate(S.info.home);
+    await navigate(start);
+    if (S.error && !S.error.network && start !== S.info.home) {
+      toast(`Cannot open ${start}: ${S.error.message}. Showing Home instead.`, 'error');
+      await navigate(S.info.home);
+    }
   }
 
   init();

@@ -117,6 +117,8 @@ test('uploads a whole folder, then downloads it as a ZIP with every file intact'
   test.skip(!BIG_FOLDER, 'set BIG_FOLDER to a folder with many and large files');
   const top = path.basename(BIG_FOLDER);
   const wanted = await tree(BIG_FOLDER);
+  // the browser's folder picker lists files only, so folders without any file in them never reach Hopper
+  for (const k of Object.keys(wanted)) if (k.endsWith('/') && !Object.keys(wanted).some((f) => f.startsWith(k) && !f.endsWith('/'))) delete wanted[k];
   const files = Object.keys(wanted).filter((k) => !k.endsWith('/')).length;
   const total = Object.keys(wanted).filter((k) => !k.endsWith('/')).reduce((n, k) => n + fs.statSync(path.join(BIG_FOLDER, k)).size, 0);
 

@@ -105,8 +105,9 @@ button { cursor: pointer; }
 }
 .crumbs::-webkit-scrollbar { display: none; }
 .crumbs:hover { border-color: var(--border); background: var(--surface-2); }
-.crumb { border: 0; background: none; padding: 4px 8px; border-radius: 6px; color: var(--muted); }
-.crumb:hover { background: var(--surface); color: var(--text); }
+.crumb, .crumb-more { flex: none; border: 0; background: none; padding: 4px 8px; border-radius: 6px; color: var(--muted); }
+.crumbs.tight .crumb:last-of-type { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.crumb:hover, .crumb-more:hover { background: var(--surface); color: var(--text); }
 .crumb:last-of-type { color: var(--text); font-weight: 600; }
 .crumb-sep { color: var(--muted); opacity: .6; display: inline-flex; }
 .crumbs .ic { width: 14px; height: 14px; }
@@ -127,6 +128,7 @@ button { cursor: pointer; }
   font-weight: 500; white-space: nowrap;
 }
 .btn:hover { background: var(--surface-2); }
+.btn:disabled, .fab:disabled { opacity: .45; cursor: default; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover { background: var(--accent-hover); }
 [data-theme="dark"] .btn.primary { color: #0e1116; }
@@ -261,8 +263,8 @@ dialog form { display: flex; flex-direction: column; gap: 14px; padding: 22px; }
 dialog h2 { margin: 0; font-size: 18px; }
 dialog p { margin: 0; color: var(--muted); }
 dialog ul { margin: 0; padding-left: 18px; color: var(--muted); max-height: 140px; overflow: auto; }
-dialog input[type="text"] { height: 40px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); outline: none; }
-dialog input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+dialog input:not([type="checkbox"]) { height: 40px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); outline: none; }
+dialog input:not([type="checkbox"]):focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 dialog .error-text { color: var(--danger); font-size: 13px; min-height: 0; }
 .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .dlg-check { display: flex; align-items: center; gap: 10px; color: var(--muted); cursor: pointer; }
@@ -286,7 +288,7 @@ dialog.preview[open] { display: flex; flex-direction: column; }
 .preview-sub, .preview-count { font-size: 12px; white-space: nowrap; }
 .preview-count { padding: 0 6px; }
 .preview-body:focus { outline: none; }
-.preview-body { flex: 1; min-height: 0; display: grid; place-items: center; background: var(--surface-2); overflow: auto; }
+.preview-body { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; background: var(--surface-2); overflow: auto; }
 .preview-body[data-kind="text"], .preview-body[data-kind="maybe"] { display: block; place-items: start stretch; background: var(--surface); }
 .preview-body img, .preview-body video { max-width: 100%; max-height: 100%; display: block; object-fit: contain; }
 .preview-body video { width: 100%; height: 100%; background: #000; }
@@ -384,7 +386,7 @@ button, a, .row, .place { -webkit-tap-highlight-color: transparent; touch-action
   .toasts { bottom: calc(96px + env(safe-area-inset-bottom)); }
 
   dialog { width: min(440px, calc(100vw - 24px)); }
-  dialog input[type="text"] { font-size: 16px; height: 44px; }
+  dialog input:not([type="checkbox"]) { font-size: 16px; height: 44px; }
   .dlg-actions .btn { height: 42px; }
   dialog.preview { width: 100vw; height: 100dvh; max-width: none; max-height: none; border-radius: 0; border: 0; }
   .preview-head { padding-top: max(10px, env(safe-area-inset-top)); }
@@ -395,6 +397,11 @@ button, a, .row, .place { -webkit-tap-highlight-color: transparent; touch-action
   .preview-note { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
 
   #login-form input { font-size: 16px; }
+}
+
+/* On touch screens the buttons are always there: only ⋯ (it has everything), so they do not cover the picture */
+@media (hover: none), (max-width: 860px) {
+  .listing.grid .act-rename, .listing.grid .act-delete, .listing.grid .act-download { display: none; }
 }
 
 /* Tablets in compact layout have room for the date column again */

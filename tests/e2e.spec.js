@@ -562,7 +562,7 @@ test('opens code and text files in a viewer with colours and line numbers', asyn
   await expect(code.locator('.tk-keyword').first()).toHaveText('const');
   await expect(code.locator('.tk-number')).toHaveText('42');
   await expect(code.locator('.tk-string')).toHaveText('"hi"');
-  await expect(code.locator('.line')).toHaveCount(4);
+  await expect(code.locator('.line')).toHaveCount(3); // the last line end does not start a fourth line
 
   await page.keyboard.press('ArrowRight'); // next previewable file, in list order
   await expect(page.locator('.preview-title strong')).not.toHaveText('app.js');
@@ -812,4 +812,401 @@ test('has no console errors while browsing', async ({ page, request }) => {
   await page.getByRole('button', { name: 'Refresh' }).click();
   await expect(rows(page)).toHaveCount(1);
   expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Faults found in the December 2026 check
+// ---------------------------------------------------------------------------
+
+const png = (page, w, h) => page.evaluate(([w, h]) => { // a real picture of this size
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const g = c.getContext('2d');
+  g.fillStyle = '#4f46e5';
+  g.fillRect(0, 0, w, h);
+  return c.toDataURL('image/png').split(',')[1];
+}, [w, h]).then((b) => Buffer.from(b, 'base64'));
+const file = (name, body) => ({ name, mimeType: 'application/octet-stream', buffer: Buffer.from(body) });
+const item = (page) => page.locator('[data-testid=upload-item]');
+const localOnly = () => test.skip(Boolean(process.env.BASE_URL) || process.platform === 'win32' || process.getuid?.() === 0, 'needs the files of a local server');
+
+test('files hidden by the filter are never deleted, moved, copied or downloaded', async ({ page, request }) => {
+  for (const n of ['fake.jpg', 'tall-one.txt', 'tall-two.txt']) await seed(request, sandbox, n, n);
+  await open(page);
+  await row(page, 'fake.jpg').getByRole('checkbox').check();
+  await page.getByLabel('Filter this folder').fill('tall');
+  await expect(rows(page)).toHaveCount(2);
+  await expect(page.getByTestId('selection-count')).toBeHidden();
+  await row(page, 'tall-one.txt').getByRole('checkbox').check();
+  await expect(page.getByTestId('selection-count')).toHaveText('1 selected');
+  await page.keyboard.press('ControlOrMeta+c');
+  await expect(page.locator('#clip-text')).toHaveText('1 item to copy');
+  await page.keyboard.press('ControlOrMeta+x');
+  await row(page, 'tall-one.txt').getByRole('checkbox').check();
+  await page.keyboard.press('Delete');
+  await expect(page.getByRole('heading', { name: 'Delete “tall-one.txt”?' })).toBeVisible();
+  await page.locator('#dlg-ok').click();
+  await expect(rows(page)).toHaveCount(1);
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['fake.jpg', 'tall-two.txt']);
+});
+
+test('after ticking "Select all" with the mouse the keys still work; also the Mac delete key', async ({ page, request }) => {
+  await seed(request, sandbox, 'a.txt', 'a');
+  await open(page);
+  await page.getByLabel('Select all').click();
+  await expect(page.getByTestId('selection-count')).toHaveText('1 selected');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('selection-count')).toBeHidden();
+  await page.getByLabel('Select all').click();
+  const mac = await page.evaluate(() => /Mac/.test(navigator.platform));
+  await page.keyboard.press(mac ? 'Backspace' : 'Delete');
+  await expect(page.getByRole('heading', { name: 'Delete “a.txt”?' })).toBeVisible();
+});
+
+test('a finished upload keeps the filter, the ticked files and a path being typed', async ({ page, request }) => {
+  for (const n of ['aa.txt', 'ab.txt', 'zz.txt']) await seed(request, sandbox, n, '1');
+  await open(page);
+  await page.route('**/api/upload?*', async (r) => { await new Promise((ok) => setTimeout(ok, 700)); await r.continue(); });
+  await page.locator('#file-input').setInputFiles(file('a-new.txt', 'n'));
+  await page.getByLabel('Filter this folder').fill('a');
+  await row(page, 'aa.txt').getByRole('checkbox').check();
+  await expect(row(page, 'a-new.txt')).toBeVisible();
+  await expect(page.getByLabel('Filter this folder')).toHaveValue('a');
+  await expect(row(page, 'aa.txt')).toHaveClass(/selected/);
+  await expect.poll(() => names(page)).not.toContain('zz.txt');
+  await page.keyboard.press('ControlOrMeta+l');
+  await page.getByLabel('Folder path').fill('/half typed');
+  await page.evaluate(() => document.getElementById('btn-refresh').onclick());
+  await page.waitForTimeout(300);
+  await expect(page.getByLabel('Folder path')).toHaveValue('/half typed');
+});
+
+test('the page only says "Uploaded" when the server has the file', async ({ page, request }) => {
+  await open(page);
+  let tries = 0;
+  await page.route('**/api/upload?*', (r) => { tries++; return r.abort(); });
+  await page.locator('#file-input').setInputFiles(file('empty.txt', ''));
+  await expect.poll(() => tries, { timeout: 10_000 }).toBeGreaterThan(1);
+  await expect(item(page)).toHaveAttribute('data-state', 'uploading');
+  await expect(item(page)).toContainText('No connection');
+  await page.unroute('**/api/upload?*');
+  await expect(item(page)).toHaveAttribute('data-state', 'done', { timeout: 10_000 });
+  expect((await readDir(request, sandbox)).map((e) => e.name)).toEqual(['empty.txt']);
+
+  // the last piece arrives, but its answer never does
+  let lost = false;
+  await page.route('**/api/upload?*', async (r) => { if (lost) return r.continue(); lost = true; await r.fetch(); return r.abort(); });
+  await page.locator('#file-input').setInputFiles(file('photo.txt', 'hello'));
+  await expect(page.locator('[data-testid=upload-item][data-name="photo.txt"]')).toHaveAttribute('data-state', 'done', { timeout: 10_000 });
+  expect((await readDir(request, sandbox)).map((e) => e.name).sort()).toEqual(['empty.txt', 'photo.txt']);
+});
+
+test('a long break in the connection does not start an upload again from zero', async ({ page, request }) => {
+  await page.addInitScript(() => localStorage.setItem('fm.chunk', '100000'));
+  await open(page);
+  const offsets = [];
+  let down = false;
+  await page.route('**/api/upload*', async (r) => {
+    if (down) return r.abort();
+    const o = new URL(r.request().url()).searchParams.get('offset');
+    if (o !== null) offsets.push(Number(o));
+    if (offsets.length === 4) down = true;
+    return r.continue();
+  });
+  const data = Buffer.alloc(1_000_000, 'q');
+  await page.locator('#file-input').setInputFiles(file('big.bin', data));
+  await expect.poll(() => down).toBe(true);
+  await expect(item(page)).toContainText('No connection');
+  // give up at once instead of after five minutes: move the page's clock
+  await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 6 * 60_000; });
+  await expect(item(page)).toHaveAttribute('data-state', 'error', { timeout: 15_000 });
+  down = false;
+  offsets.length = 0;
+  offsets.push(-1, -1, -1, -1, -1);
+  await page.getByTestId('retry-failed').click();
+  await expect(item(page)).toHaveAttribute('data-state', 'done');
+  expect(offsets[5]).toBeGreaterThanOrEqual(300_000);
+  expect((await download(request, sandbox + sep + 'big.bin')).equals(data)).toBe(true);
+});
+
+test('the upload panel tells the truth: cancelled, and the name after "Keep both"', async ({ page, request }) => {
+  await seed(request, sandbox, 'small.txt', 'old');
+  await open(page);
+  await page.locator('#file-input').setInputFiles(file('small.txt', 'new'));
+  await page.getByRole('button', { name: 'Keep both' }).click();
+  await expect(item(page).locator('.up-name')).toHaveText('small (1).txt');
+  await page.route('**/api/upload?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1500)); await r.continue().catch(() => {}); });
+  await page.locator('#file-input').setInputFiles(file('c.txt', 'c'));
+  await item(page).getByRole('button', { name: 'Cancel c.txt' }).click();
+  await expect(page.locator('#uploads-title')).toHaveText('Upload cancelled');
+});
+
+test('empty text files, unreadable files and vanished files each get their own message', async ({ page, request }) => {
+  localOnly();
+  await seed(request, sandbox, 'empty.txt', '');
+  for (const n of ['locked.txt', 'locked.png', 'gone.bin', 'also.txt']) await seed(request, sandbox, n, 'x');
+  fs.chmodSync(path.join(sandbox, 'locked.txt'), 0);
+  fs.chmodSync(path.join(sandbox, 'locked.png'), 0);
+  await open(page);
+  const body = page.locator('.preview-body');
+  await row(page, 'empty.txt').click();
+  await expect(body).toHaveText('This file is empty.');
+  await page.keyboard.press('Escape');
+  for (const n of ['locked.txt', 'locked.png']) {
+    await row(page, n).click();
+    await expect(page.getByTestId('preview-fail')).toContainText('Permission denied');
+    await page.keyboard.press('Escape');
+  }
+  fs.rmSync(path.join(sandbox, 'gone.bin'));
+  await row(page, 'gone.bin').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Download' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'This file is not there any more' })).toBeVisible();
+
+  await page.getByLabel('Select all').check();
+  await row(page, 'gone.bin').getByRole('checkbox').uncheck();
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('#btn-download').click()]);
+  await expect(page.getByRole('alert').filter({ hasText: 'Not in the ZIP' })).toContainText('locked.');
+  expect(Object.keys(readZip(fs.readFileSync(await dl.path()))).sort()).toEqual(['also.txt', 'empty.txt']);
+});
+
+test('UTF-16 text is readable; binary data in a .txt is not shown as text', async ({ page, request }) => {
+  await seed(request, sandbox, 'utf16.txt', Buffer.from('\ufeffhello', 'utf16le'));
+  await seed(request, sandbox, 'data.txt', Buffer.from([0, 1, 2, 3, 255]));
+  await open(page);
+  await row(page, 'utf16.txt').click();
+  await expect(page.getByTestId('code')).toHaveText('hello');
+  await page.keyboard.press('Escape');
+  await row(page, 'data.txt').click();
+  await expect(page.getByTestId('preview-fail')).toContainText("isn't text");
+});
+
+test('tall and small pictures fit the preview at every screen size', async ({ page, request }) => {
+  await open(page);
+  await seed(request, sandbox, 'tall.png', await png(page, 1080, 2400));
+  await seed(request, sandbox, 'tall.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="2000"><rect width="600" height="2000" fill="red"/></svg>');
+  for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.reload();
+    for (const n of ['tall.png', 'tall.svg']) {
+      await row(page, n).click();
+      const img = page.locator('.preview-body img');
+      await expect.poll(() => img.evaluate((i) => i.naturalHeight)).toBeGreaterThan(0);
+      const fits = await img.evaluate((i) => {
+        const [a, b] = [i.getBoundingClientRect(), i.parentElement.getBoundingClientRect()];
+        return { inside: a.top >= b.top - 1 && a.bottom <= b.bottom + 1, scroll: i.parentElement.scrollHeight - i.parentElement.clientHeight, shape: a.width / a.height - i.naturalWidth / i.naturalHeight };
+      });
+      expect(fits.inside, `${n} at ${width}`).toBe(true);
+      expect(fits.scroll).toBeLessThanOrEqual(1);
+      await page.keyboard.press('Escape');
+      await expect(page.locator('dialog')).toHaveCount(0);
+    }
+  }
+});
+
+test('Back closes a preview, and stays in the folder', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'inner' });
+  for (const n of ['a.txt', 'b.txt']) await seed(request, sandbox + sep + 'inner', n, `text ${n}`);
+  await open(page);
+  await row(page, 'inner').click();
+  await row(page, 'a.txt').click();
+  await expect(page.getByTestId('code')).toHaveText('text a.txt');
+  await page.goBack();
+  await expect(page.getByTestId('preview')).toHaveCount(0);
+  await expect(row(page, 'a.txt')).toBeVisible();
+  await row(page, 'a.txt').click();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByTestId('code')).toHaveText('text b.txt');
+  await page.keyboard.press('Escape'); // closed another way: the next Back leaves the folder
+  await expect(page.getByTestId('preview')).toHaveCount(0);
+  await page.waitForFunction(() => !history.state?.preview);
+  await page.goBack();
+  await expect(row(page, 'inner')).toBeVisible();
+});
+
+test('the keys come back after a click inside a PDF', async ({ page, request }) => {
+  await seed(request, sandbox, 'd.pdf', '%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]>>endobj trailer<</Root 1 0 R>>');
+  await open(page);
+  await row(page, 'd.pdf').click();
+  await page.locator('.preview-body iframe').evaluate((f) => f.focus());
+  expect(await page.evaluate(() => document.activeElement.tagName)).toBe('IFRAME');
+  await page.locator('.preview-title').hover();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('preview')).toHaveCount(0);
+});
+
+test('the error screen shows the wrong path, makes nothing elsewhere, and Back leaves it', async ({ page, request }) => {
+  await seed(request, sandbox, 'x.txt', 'x');
+  await open(page);
+  await page.keyboard.press('ControlOrMeta+l');
+  await page.getByLabel('Folder path').fill(sandbox + sep + 'nope');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('empty-state')).toContainText("Can't open this folder");
+  await expect(page.getByTestId('empty-state')).not.toContainText('null');
+  await expect(page.locator('.crumb').last()).toHaveText('nope');
+  await expect(page.locator('#btn-newfolder')).toBeDisabled();
+  await expect(page.locator('#btn-upload')).toBeDisabled();
+  await page.goBack();
+  await expect(row(page, 'x.txt')).toBeVisible();
+  await expect(page.locator('#btn-newfolder')).toBeEnabled();
+  await page.getByLabel('Filter this folder').fill('zzz');
+  await expect(page.getByTestId('empty-state')).toHaveText('No matchesNothing in this folder matches "zzz".');
+});
+
+test('a wrong address or a link to a deleted folder opens Home and says why', async ({ page }) => {
+  await page.goto('/#/100%zz');
+  await expect(page.getByRole('alert')).toContainText('not valid');
+  await expect(row(page, path.basename(sandbox))).toBeVisible();
+  await page.goto('about:blank');
+  await page.goto(`/#${encodeURI(sandbox + sep + 'deleted')}`);
+  await expect(page.getByRole('alert')).toContainText('deleted: Not found');
+  await expect(row(page, path.basename(sandbox))).toBeVisible();
+});
+
+test('without a connection the list stays, and a folder that cannot load offers "Try again"', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'inner' });
+  await seed(request, sandbox + sep + 'inner', 'in.txt', 'x');
+  await open(page);
+  await page.route('**/api/list?*', (r) => r.abort());
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByRole('alert')).toContainText('Cannot reach the server');
+  await expect(row(page, 'inner')).toBeVisible();
+  await row(page, 'inner').click();
+  await expect(page.getByTestId('empty-state')).toContainText('Cannot reach the server');
+  await page.unroute('**/api/list?*');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(row(page, 'in.txt')).toBeVisible();
+});
+
+test('a slow folder does not take over from the one opened after it; folders open at the top', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: '00-slow' });
+  await post(request, '/api/mkdir', { path: sandbox, name: '01-fast' });
+  await Promise.all([...Array(60)].map((_, i) => seed(request, sandbox, `f${i}.txt`, 'x')));
+  await Promise.all([...Array(60)].map((_, i) => seed(request, sandbox + sep + '01-fast', `g${i}.txt`, 'x')));
+  await open(page);
+  await page.route('**/api/list?*slow*', async (r) => { await new Promise((ok) => setTimeout(ok, 800)); await r.continue(); });
+  await row(page, '00-slow').click();
+  await page.locator('#content').evaluate((el) => { el.scrollTop = 2000; });
+  await row(page, '01-fast').evaluate((el) => el.click());
+  await expect(page.locator('.crumb').last()).toHaveText('01-fast');
+  expect(await page.locator('#content').evaluate((el) => el.scrollTop)).toBe(0);
+  await page.waitForTimeout(1000);
+  await expect(page.locator('.crumb').last()).toHaveText('01-fast');
+});
+
+test('rename: nothing changed means nothing happens, and a refused name can be corrected', async ({ page, request }) => {
+  const name = '  spaced  name .txt';
+  await seed(request, sandbox, name, 'x');
+  await open(page);
+  await rows(page).getByRole('checkbox').check();
+  await page.keyboard.press('F2');
+  await page.locator('#dlg-ok').click();
+  await expect(page.locator('dialog')).toHaveCount(0);
+  expect((await readDir(request, sandbox)).map((e) => e.name)).toEqual([name]);
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'New folder' }).click();
+  await page.getByLabel('Folder name').fill('n'.repeat(256));
+  await page.getByRole('button', { name: 'Create' }).click();
+  await expect(page.locator('dialog').getByRole('alert')).toHaveText('Name is too long');
+  await expect(page.getByLabel('Folder name')).toHaveValue('n'.repeat(256)); // still there
+  await page.getByLabel('Folder name').fill('short');
+  await page.getByRole('button', { name: 'Create' }).click();
+  await expect(row(page, 'short')).toBeVisible();
+});
+
+test('deleting a link says that only the link goes', async ({ page }) => {
+  localOnly();
+  fs.mkdirSync(path.join(sandbox, 'real'));
+  fs.symlinkSync(path.join(sandbox, 'real'), path.join(sandbox, 'link'));
+  await open(page);
+  await row(page, 'link').hover();
+  await row(page, 'link').getByRole('button', { name: 'Delete' }).click();
+  await expect(page.locator('dialog')).toContainText('only the link is deleted');
+  await expect(page.locator('dialog')).not.toContainText('everything inside');
+  await page.locator('#dlg-ok').click();
+  await expect(rows(page)).toHaveCount(1);
+  expect(fs.existsSync(path.join(sandbox, 'real'))).toBe(true);
+});
+
+test('a cut item that vanished is named, and Paste does not keep failing', async ({ page, request }) => {
+  await post(request, '/api/mkdir', { path: sandbox, name: 'to' });
+  for (const n of ['1.txt', '2.txt', '3.txt']) await seed(request, sandbox, n, n);
+  await open(page);
+  for (const n of ['1.txt', '2.txt', '3.txt']) await row(page, n).getByRole('checkbox').check();
+  await page.keyboard.press('ControlOrMeta+x');
+  await post(request, '/api/delete', { paths: [sandbox + sep + '2.txt'] });
+  await row(page, 'to').click();
+  await page.getByRole('button', { name: 'Paste here' }).click();
+  await expect(page.getByRole('alert')).toHaveText('Could not move “2.txt”: Not found');
+  await expect.poll(() => names(page)).toEqual(['1.txt', '3.txt']);
+  await expect(page.getByTestId('clip-bar')).toBeHidden();
+});
+
+test('an empty folder that cannot be made gives a message', async ({ page }) => {
+  localOnly();
+  fs.mkdirSync(path.join(sandbox, 'ro'), { mode: 0o555 });
+  await open(page, sandbox + sep + 'ro');
+  await page.evaluate(() => {
+    const entry = { isFile: false, name: 'newdir', createReader: () => ({ readEntries: (f) => f([]) }) };
+    const e = new Event('drop', { bubbles: true, cancelable: true });
+    e.dataTransfer = { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => entry }], files: [] };
+    window.dispatchEvent(e);
+  });
+  await expect(page.getByRole('alert')).toContainText('Could not make the folder “newdir”: Permission denied');
+});
+
+test('a folder with many files opens quickly, and ticking one does not draw it again', async ({ page }) => {
+  localOnly();
+  for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(sandbox, `f${i}`), '');
+  await open(page);
+  await expect(rows(page)).toHaveCount(3000);
+  await rows(page).first().evaluate((el) => { el.dataset.mark = 'same'; });
+  await rows(page).first().getByRole('checkbox').check();
+  await expect(page.locator('[data-mark=same]')).toHaveClass(/selected/);
+  await page.locator('#content').evaluate((el) => { el.scrollTop = 90_000; });
+  await page.evaluate(() => document.getElementById('btn-refresh').onclick());
+  await expect(rows(page)).toHaveCount(3000);
+  expect(await page.locator('#content').evaluate((el) => el.scrollTop), 'a refresh keeps the place').toBe(90_000);
+});
+
+test.describe('small screens', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('breadcrumbs are never cut in the middle: the first ones go behind "…"', async ({ page, request }) => {
+    const deep = ['holiday pictures', 'summer in the mountains', 'day one'];
+    await post(request, '/api/mkdir', { path: sandbox, name: deep.join('/'), parents: true });
+    await open(page, [sandbox, ...deep].join(sep));
+    const box = await page.locator('#crumbs').boundingBox();
+    for (const c of await page.locator('.crumb').all()) expect((await c.boundingBox()).x).toBeGreaterThanOrEqual(box.x);
+    await expect(page.locator('.crumb').last()).toHaveText('day one');
+    await page.getByRole('button', { name: 'Folders above' }).click();
+    await page.getByRole('menuitem', { name: path.basename(sandbox) }).click();
+    await expect(row(page, 'holiday pictures')).toBeVisible();
+  });
+
+  test('Escape closes the menu and the + sheet; Back closes a preview', async ({ page, request }) => {
+    await seed(request, sandbox, 'a.txt', 'a');
+    await open(page);
+    await page.getByRole('button', { name: 'Open menu' }).click();
+    await expect(page.locator('#sidebar')).toBeInViewport();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#sidebar')).not.toBeInViewport();
+    await page.getByRole('button', { name: 'Add files or a folder' }).click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#sheet')).toBeHidden();
+    await row(page, 'a.txt').click();
+    await expect(page.getByTestId('preview')).toBeVisible();
+    await page.goBack();
+    await expect(page.getByTestId('preview')).toHaveCount(0);
+    await expect(row(page, 'a.txt')).toBeVisible();
+  });
+
+  test('in a tablet grid the buttons do not cover the picture', async ({ page, request }) => {
+    await page.setViewportSize({ width: 820, height: 1180 });
+    await seed(request, sandbox, 'a.png', 'x');
+    await open(page);
+    await page.getByRole('button', { name: 'Switch view' }).click();
+    await expect(row(page, 'a.png').locator('.row-actions button:visible')).toHaveCount(1);
+    await row(page, 'a.png').getByRole('button', { name: 'More actions' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Rename' })).toBeVisible();
+  });
 });

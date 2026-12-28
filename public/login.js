@@ -17,7 +17,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) { location.reload(); return; }
-      if (res.status === 403) { location.reload(); return; } // now blocked: the server shows the blocked page
+      if (data.blocked) { location.reload(); return; } // now blocked: the server shows the blocked page
       msg.textContent = data.error || 'Something went wrong.';
       input.value = '';
       input.focus();
