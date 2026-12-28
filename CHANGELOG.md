@@ -4,6 +4,55 @@ What changed in each version of Hopper, newest first. Only 2.1.0 has a release; 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- When your sign-in ends while the page is open, Hopper asks for the password on top of the page. Uploads and what you were typing are kept.
+- "Try again" when a folder cannot load because the connection is gone.
+- Downloads send `ETag` and `Last-Modified`, so a browser can safely carry on a broken download. `HEAD` requests work.
+- A "Good to know" section in the README.
+
+### Changed
+
+- Only items you can see are deleted, moved, copied or downloaded: ticked files that the filter hides do not count.
+- A finished upload, rename, delete or paste keeps your filter, ticked files and scroll position.
+- An upload waits up to 5 minutes for a lost connection, and Retry goes on where it stopped.
+- `FM_TRUST_PROXY` is on only for `1` or `true` (`0` used to turn it on), and uses the last address in `X-Forwarded-For`.
+- A wrong setting stops the start with one clear line. A mistyped or empty `--password` or `--root` used to start without protection.
+- Partial files are now called `.hopper-<id>.part`, and old ones are removed also after a restart.
+- The sign-in cookie has the port in its name, so two Hoppers on one address no longer sign each other out. You need to sign in once more after updating.
+- Big folders open much faster, and ticking a file in them is immediate. Big files that do not get smaller are no longer compressed in a ZIP.
+- On tablets the grid shows only the ⋯ button, so the picture stays visible. Long paths on small screens start with a "…" button.
+- Back closes an open preview.
+
+### Fixed
+
+- **Lost files:** the page said "Uploaded" when the last step had failed (very long names, empty files on a bad connection).
+- **Lost files:** files with the same name that arrived at the same moment could overwrite each other.
+- **Lost files:** Replace by copy or move removed the old file even when the new one did not fit on the disk.
+- **Lost files:** merging a folder with itself through a link deleted it.
+- **Security:** guesses sent at the same time, or a made-up `X-Forwarded-For`, got past the 5-try limit.
+- **Security:** links inside the `--root` folder could be used to write outside it, and ZIPs included files from outside.
+- **Security:** Home, the `--root` folder and the folders above them could be deleted, moved or renamed in some ways.
+- **Security:** without a password, another website could add files.
+- One unreadable file broke the whole ZIP. It is now left out and named. The same for files dated after 2107.
+- Upright photos fit the preview. Empty text files open. UTF-16 text is readable, and binary data in a `.txt` is no longer shown as text.
+- Unreadable and vanished files say so, instead of "Cannot reach the server" or nothing.
+- New folder on the "Can't open this folder" screen made the folder somewhere else. The path shown there is now the wrong one you asked for, and Back leaves the screen.
+- A slow folder no longer replaces the one you opened after it, and folders open at the top.
+- An upload whose last answer got lost made a second copy.
+- Uploading into a deleted folder silently made it again.
+- Replace keeps the permissions of the old file.
+- Names keep their spaces and, on Linux and macOS, backslashes. Names longer than Linux allows get a clear message, and what you typed stays.
+- Files of your own that end in `.part` are listed and zipped.
+- Links that point outside the `--root` folder can be renamed and deleted, and deleting a link says that only the link goes.
+- `--root /` works. `m2` can be renamed to `M2` on a Mac.
+- Pasting several items goes on when one fails, and names it.
+- Keys work after ticking "Select all" with the mouse, with the Mac delete key, and after a click in a PDF once the mouse leaves it. Escape closes the menu and the + sheet.
+- Bad requests get a clear answer instead of "Server error", and cancelled uploads no longer fill the log.
+- Smaller texts: no more "null" on empty screens, "Upload cancelled", the new name after Keep both, no extra line number at the end of a file, and a message for wrong addresses and links to deleted folders.
+
 ## [2.1.0] - 2026-12-07
 
 ### Added

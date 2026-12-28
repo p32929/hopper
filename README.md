@@ -20,11 +20,11 @@ A clean, self-hosted web file manager with **zero dependencies**. Install it wit
 ## Features
 
 1. **A fast, tidy interface:** list or grid view with **thumbnails for photos and videos** (video frames are made by your browser, so the server needs nothing extra), sorting, a filter box, breadcrumbs you can type into, and light and dark themes.
-2. **Upload** files or whole folders with a button or by drag and drop. Big files go up in pieces and **pick up where they stopped** after a network hiccup. You see progress, speed and time left, and you can cancel.
-3. **Download** one file, or pick several files and folders (or a whole folder) and get them as **one ZIP**. The ZIP is made by Hopper itself, works for files over 4 GB and folders with more than 65,535 files, and skips re-compressing videos and photos, so it is quick.
+2. **Upload** files or whole folders with a button or by drag and drop. Big files go up in pieces and **pick up where they stopped** after a network hiccup. You see progress, speed and time left, and you can cancel. If Hopper restarts meanwhile, you sign in again on the same page and the upload goes on.
+3. **Download** one file, or pick several files and folders (or a whole folder) and get them as **one ZIP**. The ZIP is made by Hopper itself, works for files over 4 GB and folders with more than 65,535 files, and skips re-compressing videos and photos, so it is quick. Files the server cannot read are left out, and Hopper names them.
 4. **Copy, cut and paste, duplicate, rename, create folders and delete** (deleting asks first). Right-click a file or folder, or tap its **⋯** button on a phone, for a menu with every action; right-click empty space for paste, new folder and upload.
 5. **Preview in the browser** instead of downloading: images, video, audio, PDF, and any text or code file (`.js`, `.py`, `.json`, `Dockerfile`, logs and more) with colours, line numbers, and the arrow keys to move to the next or previous file.
-6. **Keyboard shortcuts:** `/` filter, `Ctrl/Cmd+A` select all, `Ctrl/Cmd+C` / `X` / `V` copy, cut and paste, `F2` rename, `Delete` delete, `Alt+↑` parent folder, `Ctrl/Cmd+L` type a path.
+6. **Keyboard shortcuts:** `/` filter, `Ctrl/Cmd+A` select all, `Ctrl/Cmd+C` / `X` / `V` copy, cut and paste, `F2` rename, `Delete` (or the Mac's delete key) delete, `Alt+↑` parent folder, `Ctrl/Cmd+L` type a path.
 7. Works well on **phones and tablets**.
 8. **Asks before overwriting:** when an upload or a paste meets a name that is already there, you choose **Replace** (for a folder: **Merge**), **Keep both** (`photo (1).jpg`) or **Skip**, for each item or all at once. A replaced file is only swapped out once the new one has fully arrived.
 
@@ -86,11 +86,13 @@ Then open `http://<server-ip>:3999`. Press `Ctrl+C` to stop it. Needs Node.js 18
 | `HOST` (or `--host`) | Address to listen on (`127.0.0.1` = this machine only) | `0.0.0.0` |
 | `FM_ROOT` (or `--root`) | Lock the manager to one folder (it cannot go above it) | the whole machine |
 | `FM_PASSWORD` (or `--password=...`) | Ask for this password before showing anything | no password |
-| `FM_TRUST_PROXY` | Set to `1` behind a reverse proxy so the visitor's real address is used | off |
+| `FM_TRUST_PROXY` | Set to `1` or `true` behind a reverse proxy so the visitor's real address is used | off |
 
 ```bash
 PORT=8080 FM_ROOT=/srv/share node server.js
 ```
+
+A wrong setting (an unknown option, a missing value, a folder that does not exist, a port that is taken) stops the start with one line that says why.
 
 ## Password
 
@@ -100,11 +102,22 @@ FM_PASSWORD='something long' node server.js
 node server.js --password='something long'
 ```
 
+On a computer that others use too, prefer `FM_PASSWORD`: options on the command line can be read by every program there. For a systemd service, put `FM_PASSWORD=...` in a file only you can read (`chmod 600`) and point to it with `EnvironmentFile=`.
+
 Everyone then sees a sign-in page first, and nothing else (not even the app files) until the password is right. Sessions last 7 days, and there is a **Sign out** button.
 
 **Wrong passwords are limited to 5.** On the 5th mistake the visitor's **IP address and browser** are both blocked for 7 days, and a blocked visitor gets nothing, not even with the correct password. The block list is kept in memory, so **restarting the server lifts every block**. Mistakes are counted per visitor, and a correct password resets that visitor's count.
 
-Tips: use a long password, and put HTTPS in front of it (a reverse proxy such as Caddy or nginx) if you reach it over the internet, because the password is sent as typed. Behind a proxy set `FM_TRUST_PROXY=1` so blocking uses each visitor's real address.
+Tips: use a long password, and put HTTPS in front of it (a reverse proxy such as Caddy or nginx) if you reach it over the internet, because the password is sent as typed. Behind a proxy set `FM_TRUST_PROXY=1` so blocking uses each visitor's real address: Hopper takes the **last** address in `X-Forwarded-For`, the one your own proxy added. Set it only when there really is a proxy in front.
+
+**Other websites cannot use your Hopper.** A request that changes something is refused when it comes from another site. If your proxy changes the `Host` header, let it pass on the original one (nginx: `proxy_set_header Host $http_host;`), or uploads may be refused.
+
+## Good to know
+
+1. **Empty folders:** browsers leave them out when you use **Upload folder**. Drag the folder onto the page instead and they come along.
+2. **Names in an old text encoding** (not UTF-8, seen on old Linux disks) are listed, but cannot be opened, renamed or deleted from Hopper; it says so. Rename them on the server first, for example with `convmv`.
+3. **Your home folder, the `--root` folder and every folder above them** cannot be deleted, moved or renamed.
+4. **Unfinished uploads** are kept as hidden `.hopper-....part` files, so they can go on after a break. Old ones (6 hours) are removed when Hopper cleans up or their folder is opened.
 
 ## Tests
 
